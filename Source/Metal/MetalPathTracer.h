@@ -65,8 +65,16 @@ public:
     struct Params
     {
         uint32_t frameIndex;
+        // the size the frame is rendered at
         uint32_t width;
         uint32_t height;
+        // Raze RT, dynamic resolution: the framebuffers' size (the largest a frame may be;
+        // 0: the frame's), and the MetalFX scaler's range of scale factors, output / input
+        // (from the framebuffers' size to the smallest frame; 0: a fixed size)
+        uint32_t allocWidth  = 0;
+        uint32_t allocHeight = 0;
+        float    dynScaleMin = 0;
+        float    dynScaleMax = 0;
         float    currentTime;
 
         uint32_t primaryRaysMaxAlbedoLayers;
@@ -75,6 +83,8 @@ public:
 
         // the same as ShGlobalUniform, to choose the passes on CPU
         uint32_t reflectRefractMaxDepth;
+        // Raze RT: the bounce light's rays for half of the pixels (ShGlobalUniform::indirectSamples 0)
+        bool     indirectHalfRate = false;
         float    volumetricMaxHistoryLength;
 
         id< MTLBuffer >  globalUniform;
@@ -147,7 +157,8 @@ public:
 private:
     void PrepareReservoirs( uint32_t width, uint32_t height );
     // id< MTLFXTemporalScaler >
-    id   PrepareTemporalScaler( uint32_t inputWidth, uint32_t inputHeight, uint32_t outputWidth, uint32_t outputHeight );
+    id   PrepareTemporalScaler( uint32_t inputWidth, uint32_t inputHeight, uint32_t outputWidth, uint32_t outputHeight,
+                                float dynScaleMin = 0, float dynScaleMax = 0 );
     // id< MTLFXTemporalDenoisedScaler >, and the guide images of the input size
     id   PrepareDenoisedScaler( uint32_t inputWidth, uint32_t inputHeight, uint32_t outputWidth, uint32_t outputHeight );
     void BeginPass( id< MTLCommandBuffer > cmd, __strong id< MTLComputeCommandEncoder >& enc, NSString* name );
@@ -169,6 +180,7 @@ private:
     id                            temporalScaler{ nil };
     uint32_t                      scalerInputWidth{ 0 }, scalerInputHeight{ 0 };
     uint32_t                      scalerOutputWidth{ 0 }, scalerOutputHeight{ 0 };
+    float                         scalerDynMin{ 0 }, scalerDynMax{ 0 };
     bool                          scalerNeedsReset{ true };
 
     // MetalFX temporal denoised scaler, recreated on resize; with its guides (CmComposeUnfiltered)
@@ -220,6 +232,9 @@ private:
     id< MTLTexture > hudlessImage{ nil };
 
     id< MTLBuffer > tonemapping;
+    // Thief RT: the luminance histogram of each frame, copied for the CPU (rgThiefSeenLight)
+    id< MTLBuffer > thiefHistogram[ 3 ]{};
+    uint64_t        thiefHistogramFrame{ 0 };
     id< MTLBuffer > lpmParams[ MAX_FRAMES_IN_FLIGHT ];
     id< MTLBuffer > indirectReservoirs[ MAX_FRAMES_IN_FLIGHT ];
     uint32_t        reservoirsWidth{ 0 };

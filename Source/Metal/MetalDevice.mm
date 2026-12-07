@@ -67,6 +67,11 @@
 // the same as in VulkanDevice_Init.cpp
 namespace RTGL1
 {
+extern std::atomic< bool > g_thiefSunShadowPass;   // MetalPathTracer.mm (0033)
+}
+
+namespace RTGL1
+{
 
 auto g_libConfig = std::optional< LibraryConfig >{};
 
@@ -189,6 +194,58 @@ std::optional< CaptureRequest > GetCaptureRequest()
     };
 }
 
+// Thief RT: what the display made of the presented drawables (RTGL1_METAL_PROFILE): how many were
+// shown, how far apart, and how long acquiring them waited
+struct PresentStats
+{
+    std::mutex m;
+    uint64_t   presents{ 0 }, shown{ 0 }, dropped{ 0 }, under10{ 0 }, under20{ 0 }, over20{ 0 };
+    double     lastShown{ 0 }, intervalSum{ 0 }, drawableWait{ 0 }, drawableWaitMax{ 0 };
+
+    static PresentStats& Get()
+    {
+        static PresentStats s;
+        return s;
+    }
+    // nextDrawable, timed
+    id< CAMetalDrawable > Next( CAMetalLayer* layer )
+    {
+        const auto            t = std::chrono::steady_clock::now();
+        id< CAMetalDrawable > d = [layer nextDrawable];
+        const double ms = std::chrono::duration< double, std::milli >( std::chrono::steady_clock::now() - t ).count();
+        std::lock_guard l( m );
+        drawableWait += ms;
+        drawableWaitMax = std::max( drawableWaitMax, ms );
+        return d;
+    }
+    void Track( id< CAMetalDrawable > d )
+    {
+        {
+            std::lock_guard l( m );
+            presents++;
+        }
+        [d addPresentedHandler:^( id< MTLDrawable > dr ) {
+          const double t = dr.presentedTime;
+          auto&        st = PresentStats::Get();
+          std::lock_guard l( st.m );
+          if( t <= 0 )
+          {
+              st.dropped++;
+              return;
+          }
+          const double prev = st.lastShown;
+          st.lastShown      = t;
+          if( prev > 0 && t > prev && t - prev < 0.2 )
+          {
+              const double ms = ( t - prev ) * 1000.0;
+              st.shown++;
+              st.intervalSum += ms;
+              ( ms < 10.0 ? st.under10 : ms < 20.0 ? st.under20 : st.over20 )++;
+          }
+        }];
+    }
+};
+
 void OnFrameCompleted( id< MTLCommandBuffer > c, std::atomic< double >& gpuFrameTime )
 {
     if( c.GPUEndTime > c.GPUStartTime )
@@ -203,8 +260,41 @@ void OnFrameCompleted( id< MTLCommandBuffer > c, std::atomic< double >& gpuFrame
         {
             RTGL1::debug::Error( "Metal backend: command buffer failed: {}",
                                  c.error ? c.error.localizedDescription.UTF8String : "(no info)" );
+            // which one, how long it ran, and which of its passes did not finish (a GPU
+            // timeout: the pass that hung)
+            RTGL1::debug::Error( "Metal backend:   '{}', GPU time {:.3f} s",
+                                 c.label ? c.label.UTF8String : "?",
+                                 c.GPUEndTime > c.GPUStartTime ? c.GPUEndTime - c.GPUStartTime : 0.0 );
+            NSArray* infos = c.error ? c.error.userInfo[ MTLCommandBufferEncoderInfoErrorKey ] : nil;
+            if( [infos isKindOfClass:[NSArray class]] )
+            {
+                int done = 0;
+                for( id< MTLCommandBufferEncoderInfo > e in infos )
+                {
+                    if( e.errorState == MTLCommandEncoderErrorStateCompleted )
+                    {
+                        done++;
+                        continue;
+                    }
+                    const char* st = e.errorState == MTLCommandEncoderErrorStateFaulted    ? "FAULTED"
+                                     : e.errorState == MTLCommandEncoderErrorStateAffected ? "affected"
+                                     : e.errorState == MTLCommandEncoderErrorStatePending  ? "pending"
+                                                                                           : "unknown";
+                    NSString* sp = e.debugSignposts.count > 0 ? [e.debugSignposts componentsJoinedByString:@" / "] : @"";
+                    RTGL1::debug::Error( "Metal backend:     pass '{}' {} {}", e.label ? e.label.UTF8String : "?", st, sp.UTF8String );
+                }
+                RTGL1::debug::Error( "Metal backend:     ({} passes before it completed)", done );
+            }
         }
     }
+}
+
+// a command buffer that, when it fails, says which of its passes did
+id< MTLCommandBuffer > NewCommandBuffer( id< MTLCommandQueue > q )
+{
+    MTLCommandBufferDescriptor* d = [MTLCommandBufferDescriptor new];
+    d.errorOptions                = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+    return [q commandBufferWithDescriptor:d];
 }
 
 // bgra8 is the swapchain image, sRGB-encoded
@@ -632,6 +722,12 @@ void FillUniform( RTGL1::ShGlobalUniform* gu, const RgDrawFrameInfo& drawInfo, c
         gu->lightIndexIgnoreFPVShadows = lightManager->GetLightIndexForShaders(
             currentFrameState.GetFrameIndex(), params.lightUniqueIdIgnoreFirstPersonViewerShadows );
         gu->cellWorldSize       = std::max( params.cellWorldSize, 0.001f );
+        // Thief RT (0033): +4 in it tells RtRaygenDirect to read the moon's shadow from
+        // ThiefSunShadow -- not when that pass is off (its shader did not build)
+        if( !g_thiefSunShadowPass.load() && ( uint32_t( gu->cellWorldSize + 0.5f ) & 4u ) != 0 )
+        {
+            gu->cellWorldSize -= 4.0f;
+        }
         gu->gradientMultDiffuse = std::clamp( params.directDiffuseSensitivityToChange, 0.0f, 1.0f );
         gu->gradientMultIndirect =
             std::clamp( params.indirectDiffuseSensitivityToChange, 0.0f, 1.0f );
@@ -968,8 +1064,10 @@ void FillUniform( RTGL1::ShGlobalUniform* gu, const RgDrawFrameInfo& drawInfo, c
 
             RG_SET_VEC3_A( &gu->smokeAlbedoDensity[ i * 4 ], params.pAlbedoDensity[ i ].data );
             RG_MAX_VEC3( &gu->smokeAlbedoDensity[ i * 4 ], 0.0f );
-            gu->smokeAlbedoDensity[ i * 4 + 3 ] =
-                std::max( 0.0f, params.pAlbedoDensity[ i ].data[ 3 ] );
+            // Raze RT: NOT clamped at zero -- a puff of negative density is a clearing
+            // (the wake: something moving through the smoke thins it there; Raze RT's
+            // shaders, Smoke.h). Clamped, every clearing arrived as an empty puff.
+            gu->smokeAlbedoDensity[ i * 4 + 3 ] = params.pAlbedoDensity[ i ].data[ 3 ];
 
             // Across-view radius. Falls back to the along-view one, which makes
             // the puff a sphere and is what every caller that does not set
@@ -977,6 +1075,17 @@ void FillUniform( RTGL1::ShGlobalUniform* gu, const RgDrawFrameInfo& drawInfo, c
             gu->smokeShape[ i * 4 ] =
                 params.pShape ? std::max( 0.001f, params.pShape[ i ].data[ 0 ] )
                               : std::max( 0.001f, params.pPuffs[ i ].data[ 3 ] );
+            // Raze RT: the axis (shape.yzw) Smoke.h stretches a puff along -- it was never
+            // copied, so every puff was a ball round shape.x. Sent for a clearing (negative
+            // density: a bullet's track is a long one along the shot); zero for the rest,
+            // which keeps the smoke's puffs the balls they have always been.
+            {
+                const bool  stretched = params.pShape && params.pAlbedoDensity[ i ].data[ 3 ] < 0.0f;
+                for( int k = 1; k < 4; k++ )
+                {
+                    gu->smokeShape[ i * 4 + k ] = stretched ? params.pShape[ i ].data[ k ] : 0.0f;
+                }
+            }
         }
         // Doom64-RT: proves the pNext link and the uniform copy, which is the one
         // step the engine-side log cannot see. If stage C says "sent" and this
@@ -1333,7 +1442,9 @@ void FillUniform( RTGL1::ShGlobalUniform* gu, const RgDrawFrameInfo& drawInfo, c
         gu->svgfIndirAntilag = !!illum.svgfIndirAntilag;
 
         gu->directSamples         = std::clamp( illum.directSamples, 1u, 8u );
-        gu->indirectSamples       = std::clamp( illum.indirectSamples, 1u, 8u );
+        // (Raze RT: 0 -- the bounce light traced for half of the pixels each frame, in a
+        // checkerboard that alternates; see RtRaygenIndirect.inl)
+        gu->indirectSamples       = illum.indirectSamples == 0 ? 0u : std::clamp( illum.indirectSamples, 1u, 8u );
         // 32 -> 64 (2026-08-17): pure loop bound in calcInitialReservoir, no
         // rays traced, no fixed-size arrays -- and scenes dense with small
         // emitters (the stripe-bulb rooms) genuinely need more candidates to
@@ -1476,6 +1587,50 @@ struct RTGL1::MetalDevice::Impl
     // MTLFXTemporalDenoisedScaler: RG_DENOISER_METALFX
     bool metalFXDenoiserAvailable{ false };
     float metalFXDenoiserMinScale{ 1.0f }, metalFXDenoiserMaxScale{ 1.0f };
+    // the MetalFX temporal scaler's range of input content scales (dynamic resolution)
+    float metalFXScalerMinScale{ 1.0f }, metalFXScalerMaxScale{ 2.0f };
+
+    // Raze RT, dynamic resolution: the frame is rendered at a size that follows the GPU's
+    // frame time (RTGL1_DYNRES_FPS, its target frame rate; RTGL1_DYNRES_MIN, the smallest
+    // size, a fraction of the output's), into framebuffers made for the size asked for
+    // (RgStartFrameRenderResolutionParams, the largest it may be)
+    struct DynamicResolution
+    {
+        // the frame's size, a fraction of the framebuffers' (width and height)
+        float scale{ 1.0f };
+        // the GPU time of the last frame that finished, and the fraction it was rendered at
+        std::shared_ptr< std::atomic< double > > gpuTime{ std::make_shared< std::atomic< double > >( 0.0 ) };
+        std::shared_ptr< std::atomic< float > >  gpuTimeScale{ std::make_shared< std::atomic< float > >( 1.0f ) };
+        // the GPU end of the latest finished frame (see the completed handler)
+        std::shared_ptr< std::atomic< double > > gpuLastEnd{ std::make_shared< std::atomic< double > >( 0.0 ) };
+        // the size of the frame last rendered with each frame index (its framebuffers' content: the
+        // _Prev ones of the next frame), and the framebuffers' size it was in; the latter also the
+        // last frame's
+        struct Size
+        {
+            uint32_t width{ 0 }, height{ 0 }, allocWidth{ 0 }, allocHeight{ 0 };
+        };
+        Size     at[ MAX_FRAMES_IN_FLIGHT ]{};
+        uint32_t allocWidth{ 0 }, allocHeight{ 0 };
+        bool     wasActive{ false };
+
+        // the test (RTGL1_DYNRES_TEST, Raze RT's rt_dynres_test): the size held at a few steps
+        // from the largest to the smallest, the GPU time measured at each
+        struct Test
+        {
+            bool                  on{ false };
+            int                   step{ 0 };
+            int                   frames{ 0 };
+            std::vector< double > samples;
+            struct Result
+            {
+                float    scale;
+                uint32_t width, height;
+                double   median, low, high;
+            };
+            std::vector< Result > results;
+        } test;
+    } dyn;
     // MTLFXFrameInterpolator: RgFrameGenerationMode, with the MetalFX temporal upscaling
     bool frameInterpolationAvailable{ false };
     bool effectWipeIsUsed{ false };
@@ -1610,7 +1765,10 @@ struct RTGL1::MetalDevice::Impl
         double            sincePrint{ 0 }; // ms, between the last two prints
         double   waitFrame{ 0 }, startFrame{ 0 }, betweenFrames{ 0 }, uploads{ 0 }, sceneBuild{ 0 },
                  render{ 0 }, drawFrame{ 0 }, clouds{ 0 }, skyCubemap{ 0 }, skyAlbedo{ 0 };
-        uint64_t skyDraws{ 0 };
+        // Raze RT: of the uploads, adding to the scene (copies, content keys, geometry infos)
+        double   sceneAdd{ 0 };
+        uint64_t uploadVerts{ 0 };
+        uint64_t skyDraws{ 0 }, skyReused{ 0 };
         uint64_t primitives{ 0 }, frames{ 0 };
 
         static double Ms( Clock::time_point a, Clock::time_point b )
@@ -1633,12 +1791,25 @@ void RTGL1::MetalDevice::Impl::PresentAsync( id< MTLCommandBuffer >       cmd,
     dispatch_semaphore_t         sem          = frameSemaphore;
     auto                         frameTime    = gpuFrameTime;
     id< MTLDevice >              dev          = device;
+    // Thief RT: with the display's sync, the generated frame is shown for one refresh, then the
+    // real one: paced by half the measured GPU frame time instead, which counted the wait this
+    // very pacing makes (each frame held for half of it, for want of a drawable), it locked at
+    // ~25 real frames a second on a 120 Hz display
+    const bool                   synced       = layer.displaySyncEnabled;
+    // most of one refresh (never above a 120 Hz one, should the mode report no rate): on the
+    // display's sync, the next refresh after the generated one
+    const double                 refresh      = 0.9 * std::min( RefreshInterval(), 1.0 / 120.0 );
 
     [cmd addCompletedHandler:^( id< MTLCommandBuffer > c ) {
       OnFrameCompleted( c, *frameTime );
 
       dispatch_async( dq, ^{
-        id< MTLCommandBuffer > pc = [q commandBuffer];
+      // Thief RT: the drawables from nextDrawable are autoreleased: a dispatch queue drains its pool
+      // only when its thread idles, which a queue busy presenting never does, so each drawable was
+      // held long after it was shown, and the 3 of them sufficed for ~60 a second (30 frames + 30
+      // generated): released with the block instead
+      @autoreleasepool {
+        id< MTLCommandBuffer > pc = NewCommandBuffer( q );
         pc.label                  = @"RTGL1 present";
 
         auto l_blit = [ & ]( id< CAMetalDrawable > drawable, id< MTLTexture > src, NSString* label ) {
@@ -1682,8 +1853,9 @@ void RTGL1::MetalDevice::Impl::PresentAsync( id< MTLCommandBuffer >       cmd,
         bool generatedPresented = false;
         if( generated )
         {
-            if( id< CAMetalDrawable > d = [metalLayer nextDrawable] )
+            if( id< CAMetalDrawable > d = PresentStats::Get().Next( metalLayer ) )
             {
+                PresentStats::Get().Track( d );
                 l_blit( d, generated, @"Blit generated frame to swapchain" );
                 if( capturePath && captureGenerated )
                 {
@@ -1694,8 +1866,9 @@ void RTGL1::MetalDevice::Impl::PresentAsync( id< MTLCommandBuffer >       cmd,
             }
         }
 
-        if( id< CAMetalDrawable > d = [metalLayer nextDrawable] )
+        if( id< CAMetalDrawable > d = PresentStats::Get().Next( metalLayer ) )
         {
+            PresentStats::Get().Track( d );
             l_blit( d, real, @"Blit to swapchain" );
             if( capturePath && !captureBuffer )
             {
@@ -1705,7 +1878,8 @@ void RTGL1::MetalDevice::Impl::PresentAsync( id< MTLCommandBuffer >       cmd,
             if( generatedPresented )
             {
                 // pace: the generated frame is shown for a half of the frame time
-                [pc presentDrawable:d afterMinimumDuration:std::clamp( frameTime->load() * 0.5, 0.0, 0.05 )];
+                [pc presentDrawable:d
+                    afterMinimumDuration:synced ? refresh : std::clamp( frameTime->load() * 0.5, 0.0, 0.05 )];
             }
             else
             {
@@ -1724,6 +1898,7 @@ void RTGL1::MetalDevice::Impl::PresentAsync( id< MTLCommandBuffer >       cmd,
             [pc waitUntilCompleted];
             SaveCapture( captureBuffer, cw, ch, *capturePath );
         }
+      }
       } );
     }];
     [cmd commit];
@@ -1796,7 +1971,8 @@ id RTGL1::MetalDevice::Impl::PrepareFrameInterpolator( uint32_t       inputWidth
         {
             fg.presentQueue       = [device newCommandQueue];
             fg.presentQueue.label = @"RTGL1 present";
-            fg.presentDispatch    = dispatch_queue_create( "RTGL1 present", DISPATCH_QUEUE_SERIAL );
+            fg.presentDispatch    = dispatch_queue_create(
+                "RTGL1 present", dispatch_queue_attr_make_with_autorelease_frequency( DISPATCH_QUEUE_SERIAL, DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM ) );
         }
 
         fg.interpolator = fi;
@@ -1853,6 +2029,14 @@ RTGL1::MetalDevice::MetalDevice( const RgInstanceCreateInfo* pInfo )
     impl->hardwareRayTracing = [impl->device supportsFamily:MTLGPUFamilyApple9];
     impl->metalFXAvailable   = [MTLFXTemporalScalerDescriptor supportsDevice:impl->device];
     impl->metalFXDenoiserAvailable = impl->metalFXAvailable && MetalPathTracer::IsMetalFXDenoiserSupported( impl->device );
+    if( impl->metalFXAvailable )
+    {
+        impl->metalFXScalerMinScale = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:impl->device];
+        impl->metalFXScalerMaxScale = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:impl->device];
+        debug::Info( "Metal backend: MetalFX temporal scaler: input content scale {} .. {}",
+                     impl->metalFXScalerMinScale,
+                     impl->metalFXScalerMaxScale );
+    }
     if( @available( macOS 26.0, * ) )
     {
         if( impl->metalFXDenoiserAvailable )
@@ -2159,7 +2343,7 @@ void RTGL1::MetalDevice::DrawFrame( const RgDrawFrameInfo* pInfo )
 
     @autoreleasepool
     {
-        id< MTLCommandBuffer > cmd = [impl->queue commandBuffer];
+        id< MTLCommandBuffer > cmd = NewCommandBuffer( impl->queue );
         cmd.label                  = @"RTGL1 frame";
 
         const CGSize   drawableSize = impl->layer.drawableSize;
@@ -2227,8 +2411,11 @@ void RTGL1::MetalDevice::DrawFrame( const RgDrawFrameInfo* pInfo )
 
         const auto res = rtPath ? CalculateRenderResolution( impl->resolution, width, height, impl->metalFXAvailable )
                                 : RenderResolution{ width, height, false };
-        const uint32_t renderWidth  = res.width;
-        const uint32_t renderHeight = res.height;
+        // (dynamic resolution: the framebuffers' size, the frame's is chosen below)
+        const uint32_t allocWidth   = res.width;
+        const uint32_t allocHeight  = res.height;
+        uint32_t       renderWidth  = res.width;
+        uint32_t       renderHeight = res.height;
 
         // RG_DENOISER_METALFX: denoises and upscales, so only with the MetalFX upscaling
         // (Doom 64 RT's macOS menu asks for it as Ray Reconstruction with the MetalFX upscaler)
@@ -2284,6 +2471,231 @@ void RTGL1::MetalDevice::DrawFrame( const RgDrawFrameInfo* pInfo )
                 impl->fg.inputWidth = impl->fg.inputHeight = impl->fg.outputWidth = impl->fg.outputHeight = 0;
             }
         }
+        // Raze RT, dynamic resolution: the frame's size, from the GPU time of the latest finished
+        // frame, toward the target frame rate. Pixels cost about the same each, so the size
+        // that fits is the measured one scaled by the square root of budget / time; it goes
+        // down quickly (a heavy room, an explosion) and back up slowly (no pumping). Not with
+        // the MetalFX denoiser or frame interpolation (fixed sizes), nor without ray tracing.
+        float dynScaleMin = 0, dynScaleMax = 0;
+        {
+            const char* fpsEnv  = std::getenv( "RTGL1_DYNRES_FPS" );
+            const char* minEnv  = std::getenv( "RTGL1_DYNRES_MIN" );
+            const double fps    = fpsEnv ? std::atof( fpsEnv ) : 0.0;
+            // (MetalFX upscales by its own range of factors: the size asked for must be in it)
+            const bool scalerFits =
+                !res.temporalUpscaling ||
+                ( float( width ) / float( allocWidth ) <= impl->metalFXScalerMaxScale * 0.99f &&
+                  float( height ) / float( allocHeight ) <= impl->metalFXScalerMaxScale * 0.99f );
+            const bool  active  = rtPath && fps > 1.0 && !metalFXDenoiser && !frameInterpolation && allocWidth >= 64 &&
+                                 allocHeight >= 64 && scalerFits;
+            auto& d = impl->dyn;
+            if( active )
+            {
+                // the smallest: a fraction of the output, not smaller than MetalFX can upscale
+                double minOut = minEnv ? std::clamp( std::atof( minEnv ), 0.2, 1.0 ) : 0.4;
+                if( res.temporalUpscaling )
+                {
+                    minOut = std::max( minOut, 1.0 / double( std::max( 1.0f, impl->metalFXScalerMaxScale ) ) + 0.01 );
+                }
+                const float sMin = std::clamp( float( minOut * double( width ) / double( allocWidth ) ), 0.05f, 1.0f );
+
+                if( !d.wasActive || d.allocWidth != allocWidth || d.allocHeight != allocHeight )
+                {
+                    d.scale = 1.0f;
+                    d.gpuTime->store( 0.0 );
+                }
+
+                // (a little under the frame time of the target: 0.92 left ~8% unused)
+                const double budget = 0.95 / fps;
+                const double g      = d.gpuTime->load();
+                const float  sUsed  = d.gpuTimeScale->load();
+
+                // the test: instead of the controller
+                constexpr int TestSteps = 8, TestWarmup = 30, TestSamples = 90;
+                auto          testScale = [ & ]( int step ) {
+                    return 1.0f - ( 1.0f - sMin ) * float( step ) / float( TestSteps - 1 );
+                };
+                if( !d.test.on && std::getenv( "RTGL1_DYNRES_TEST" ) )
+                {
+                    unsetenv( "RTGL1_DYNRES_TEST" );
+                    d.test = {};
+                    d.test.on = true;
+                    debug::Warning( "Dynamic resolution test: {} sizes from {}x{} down to {:.0f}% of it, about {} s -- hold still",
+                                    TestSteps,
+                                    allocWidth,
+                                    allocHeight,
+                                    sMin * 100.0f,
+                                    TestSteps * ( TestWarmup + TestSamples ) / std::max( 30, int( fps ) ) );
+                }
+                if( d.test.on )
+                {
+                    auto&       t = d.test;
+                    const float s = testScale( t.step );
+                    // (a measurement of a frame at this step's size, after its warm-up)
+                    if( t.frames >= TestWarmup && g > 1e-4 && std::abs( sUsed - float( std::max( 2u, uint32_t( float( allocWidth ) * s + 0.5f ) & ~1u ) ) / float( allocWidth ) ) < 1e-4f )
+                    {
+                        t.samples.push_back( g );
+                    }
+                    t.frames++;
+                    if( int( t.samples.size() ) >= TestSamples || t.frames > ( TestWarmup + TestSamples ) * 4 )
+                    {
+                        std::sort( t.samples.begin(), t.samples.end() );
+                        const size_t n = t.samples.size();
+                        if( n > 0 )
+                        {
+                            t.results.push_back( { s,
+                                                   std::max( 2u, uint32_t( float( allocWidth ) * s + 0.5f ) & ~1u ),
+                                                   std::max( 2u, uint32_t( float( allocHeight ) * s + 0.5f ) ),
+                                                   t.samples[ n / 2 ],
+                                                   t.samples[ n / 10 ],
+                                                   t.samples[ ( n * 9 ) / 10 ] } );
+                        }
+                        t.samples.clear();
+                        t.frames = 0;
+                        t.step++;
+                    }
+                    if( t.step >= TestSteps )
+                    {
+                        // GPU time = fixed + per pixel: least squares over the medians
+                        double sx = 0, sy = 0, sxx = 0, sxy = 0;
+                        const double k = double( t.results.size() );
+                        for( const auto& r : t.results )
+                        {
+                            const double mp = double( r.width ) * r.height / 1e6;
+                            sx += mp, sy += r.median * 1000.0, sxx += mp * mp, sxy += mp * r.median * 1000.0;
+                        }
+                        const double den   = k * sxx - sx * sx;
+                        const double perMp = den > 1e-9 ? ( k * sxy - sx * sy ) / den : 0.0;
+                        const double fixed = k > 0 ? ( sy - perMp * sx ) / k : 0.0;
+                        debug::Warning( "Dynamic resolution test: render size, GPU frame time (median; 10%..90%)" );
+                        for( const auto& r : t.results )
+                        {
+                            const double mp = double( r.width ) * r.height / 1e6;
+                            debug::Warning( "  {:>3.0f}%  {:>4}x{:<4} {:.2f} MP   {:6.2f} ms  ({:.2f} .. {:.2f})   {:5.1f} fps",
+                                            r.scale * 100.0f,
+                                            r.width,
+                                            r.height,
+                                            mp,
+                                            r.median * 1000.0,
+                                            r.low * 1000.0,
+                                            r.high * 1000.0,
+                                            r.median > 0 ? 1.0 / r.median : 0.0 );
+                        }
+                        if( t.results.size() >= 2 )
+                        {
+                            const auto&  a      = t.results.front();
+                            const auto&  b      = t.results.back();
+                            const double pixRat = double( b.width ) * b.height / ( double( a.width ) * a.height );
+                            const double timRat = b.median / std::max( a.median, 1e-6 );
+                            debug::Warning( "  fit: {:.2f} ms fixed (whatever the size) + {:.2f} ms per million pixels", fixed, perMp );
+                            debug::Warning( "  smallest vs largest: {:.0f}% of the pixels took {:.0f}% of the time "
+                                            "(scaling efficiency {:.0f}%: 100% = time falls as the pixels do)",
+                                            pixRat * 100.0,
+                                            timRat * 100.0,
+                                            ( 1.0 - timRat ) / std::max( 1.0 - pixRat, 1e-6 ) * 100.0 );
+                            // the largest size the fit says is within the controller's budget
+                            const double budgetMs = budget * 1000.0;
+                            const double allocMp  = double( allocWidth ) * allocHeight / 1e6;
+                            if( fixed >= budgetMs || perMp <= 1e-6 )
+                            {
+                                debug::Warning( "  target {} fps ({:.1f} ms with the margin): {}",
+                                                int( fps ),
+                                                budgetMs,
+                                                fixed >= budgetMs ? "out of reach at any size (the fixed part alone is over it)"
+                                                                  : "the size does not matter here" );
+                            }
+                            else
+                            {
+                                const double fitScale = std::sqrt( ( budgetMs - fixed ) / perMp / allocMp );
+                                debug::Warning( "  target {} fps ({:.1f} ms with the margin): the largest size that fits is about {:.0f}% ({}x{}){}",
+                                                int( fps ),
+                                                budgetMs,
+                                                std::min( fitScale, 1.0 ) * 100.0,
+                                                uint32_t( allocWidth * std::min( fitScale, 1.0 ) ),
+                                                uint32_t( allocHeight * std::min( fitScale, 1.0 ) ),
+                                                fitScale >= 1.0 ? " -- the largest, with room to spare"
+                                                : fitScale < sMin ? " -- below the lowest scale: the target is missed there"
+                                                                  : "" );
+                            }
+                        }
+                        t.on = false;
+                    }
+                    else
+                    {
+                        d.scale = testScale( t.step );
+                    }
+                }
+                else if( g > 1e-4 )
+                {
+                    const float desired = std::clamp( float( double( sUsed ) * std::sqrt( budget / g ) ), sMin, 1.0f );
+                    // (a small difference is left alone: the measurement is noisy)
+                    if( std::abs( desired - d.scale ) > 0.015f * d.scale )
+                    {
+                        d.scale += ( desired - d.scale ) * ( desired < d.scale ? 0.35f : 0.06f );
+                    }
+                }
+                d.scale = std::clamp( d.scale, sMin, 1.0f );
+
+                auto l_size = [ & ]( float s, uint32_t& w, uint32_t& h ) {
+                    w = std::min( allocWidth, std::max( 2u, uint32_t( float( allocWidth ) * s + 0.5f ) & ~1u ) ); // (even: checkerboarding)
+                    h = std::min( allocHeight, std::max( 2u, uint32_t( float( allocHeight ) * s + 0.5f ) ) );
+                };
+                l_size( d.scale, renderWidth, renderHeight );
+
+                if( res.temporalUpscaling )
+                {
+                    // the scaler's range: output / input, from the framebuffers' size to the
+                    // smallest frame, on both axes, as the sizes are rounded (a little margin)
+                    uint32_t minW, minH;
+                    l_size( sMin, minW, minH );
+                    const float lo = std::min( float( width ) / float( allocWidth ), float( height ) / float( allocHeight ) );
+                    const float hi = std::max( float( width ) / float( minW ), float( height ) / float( minH ) );
+                    dynScaleMin    = std::max( impl->metalFXScalerMinScale, lo * 0.995f );
+                    dynScaleMax    = std::min( impl->metalFXScalerMaxScale, hi * 1.005f );
+                    dynScaleMax    = std::max( dynScaleMax, dynScaleMin );
+                }
+
+                // the frame's GPU time, to the next frames: with the size it was rendered at
+                {
+                    auto gpuTime      = d.gpuTime;
+                    auto gpuTimeScale = d.gpuTimeScale;
+                    auto gpuLastEnd   = d.gpuLastEnd;
+                    const float s     = float( renderWidth ) / float( allocWidth );
+                    [cmd addCompletedHandler:^( id< MTLCommandBuffer > c ) {
+                      if( c.status == MTLCommandBufferStatusCompleted && c.GPUEndTime > c.GPUStartTime )
+                      {
+                          // a frame's start to its end overstates its cost when the frames
+                          // overlap on the GPU (the next one begins while this one's upscaling
+                          // and presenting finish): 15.8 ms each at 72 fps (13.9 ms apart) kept
+                          // the size at its smallest for a 60 fps target. The time from the
+                          // previous frame's end is what a GPU-bound frame costs; when the GPU
+                          // waits between frames, that is longer than the frame, then its span
+                          const double span = c.GPUEndTime - c.GPUStartTime;
+                          const double prev = gpuLastEnd->exchange( c.GPUEndTime );
+                          const double gap  = prev > 0 && c.GPUEndTime > prev ? c.GPUEndTime - prev : span;
+                          gpuTime->store( std::min( std::min( span, gap ), 0.25 ) );
+                          gpuTimeScale->store( s );
+                      }
+                    }];
+                }
+            }
+            if( active != d.wasActive )
+            {
+                debug::Info( "Metal backend: dynamic resolution {}", active ? "on" : "off" );
+            }
+            if( active && profile && impl->cpu.printNow )
+            {
+                debug::Warning( "Metal profile: dynamic resolution {}x{} of {}x{} ({:.0f}%), last GPU frame {:.2f} ms",
+                                renderWidth,
+                                renderHeight,
+                                allocWidth,
+                                allocHeight,
+                                double( d.scale ) * 100.0,
+                                d.gpuTime->load() * 1000.0 );
+            }
+            d.wasActive = active;
+        }
+
         // the generated frame to present before the current one
         id< MTLTexture > generated = nil;
         // if not null, present asynchronously: this (a copy of the current frame), after 'generated'
@@ -2292,9 +2704,11 @@ void RTGL1::MetalDevice::DrawFrame( const RgDrawFrameInfo* pInfo )
         // RenderResolutionHelper::GetMipLodBias: sharper textures, if upscaling
         // (with Doom 64 RT's offset, RgDrawFrameTexturesParams::mipLodBiasOffset; the same bias is in the
         // uniform, texFilterParams, for the three-point filtering)
-        impl->textures->SetMipLodBias(
-            FillUniformCtx::Res{ renderWidth, renderHeight, width, height, res.temporalUpscaling }.GetMipLodBias(
-                pnext::get< RgDrawFrameTexturesParams >( *pInfo ).mipLodBiasOffset ) );
+        // (by the framebuffers' size, not the frame's: with dynamic resolution, that would
+        // change the samplers of all textures every few frames; the uniform gets the same)
+        const float mipLodBias = FillUniformCtx::Res{ allocWidth, allocHeight, width, height, res.temporalUpscaling }
+                                     .GetMipLodBias( pnext::get< RgDrawFrameTexturesParams >( *pInfo ).mipLodBiasOffset );
+        impl->textures->SetMipLodBias( mipLodBias );
 
         // global uniform
         {
@@ -2356,6 +2770,37 @@ void RTGL1::MetalDevice::DrawFrame( const RgDrawFrameInfo* pInfo )
 
             gu.fluidEnabled = impl->fluid && impl->fluid->Active();
             RG_SET_VEC3_A( gu.fluidColor, impl->fluidColor.data );
+            gu.texFilterParams[ 1 ] = mipLodBias;
+            // Raze RT: the rays cull triangles seen from behind -- in the one-sided group only
+            // (MetalScene: every other instance disables culling), so on whatever was asked
+            gu.rayCullBackFaces = 1;
+
+            // Raze RT, dynamic resolution: the previous frame's size, by which its framebuffers
+            // (the _Prev ones, the histories) are laid out -- in two spare fields, read by the
+            // shaders' RG_PREV_RENDER_WIDTH / HEIGHT. 0: the same as this frame's.
+            // (by frame index: a frame that was not rendered left the framebuffers of its index as
+            // they were; also when dynamic resolution has just gone off -- the histories are of the
+            // smaller size)
+            {
+                auto&       d    = impl->dyn;
+                const auto& prev = d.at[ ( impl->frameIndex + MAX_FRAMES_IN_FLIGHT - 1 ) % MAX_FRAMES_IN_FLIGHT ];
+                if( prev.width == 0 || prev.allocWidth != allocWidth || prev.allocHeight != allocHeight )
+                {
+                    gu._padlava1 = 0;
+                    gu._padlava  = 0;
+                }
+                else
+                {
+                    gu._padlava1 = float( prev.width );
+                    gu._padlava  = float( prev.height );
+                }
+                if( rtPath && !( pInfo->presentPrevFrame && impl->pathTracer->GetPrevPresented() ) ) // (a frame that is rendered)
+                {
+                    d.at[ impl->frameIndex ] = { renderWidth, renderHeight, allocWidth, allocHeight };
+                    d.allocWidth             = allocWidth;
+                    d.allocHeight            = allocHeight;
+                }
+            }
 
             memcpy( impl->globalUniform[ impl->frameIndex ].contents, &gu, sizeof( gu ) );
         }
@@ -2385,7 +2830,20 @@ void RTGL1::MetalDevice::DrawFrame( const RgDrawFrameInfo* pInfo )
                 // Doom 64 RT: the volumetric cloud map, marched once, read by both sky passes
                 impl->pathTracer->ProcessClouds( cmd, b, impl->frameIndex, impl->uniform.cloudParams0[ 0 ] > 0.5f );
                 const auto tClouds = Impl::CpuProfile::Clock::now();
-                impl->rasterizer->RenderSkyCubemap( cmd, *impl->rtShaders, b );
+                // (kept while the sky is as it was: not with the clouds, they move)
+                {
+                    const auto& sp = pnext::get< RgDrawFrameSkyParams >( *pInfo );
+                    uint64_t    salt = 0;
+                    for( float f : { sp.skyViewerPosition.data[ 0 ], sp.skyViewerPosition.data[ 1 ], sp.skyViewerPosition.data[ 2 ] } )
+                    {
+                        uint32_t u;
+                        memcpy( &u, &f, sizeof( u ) );
+                        salt = ( salt ^ u ) * 0x100000001B3ull;
+                    }
+                    const bool clouds = impl->uniform.cloudParams0[ 0 ] > 0.5f;
+                    impl->rasterizer->RenderSkyCubemap( cmd, *impl->rtShaders, b, salt, clouds );
+                    impl->cpu.skyReused += impl->rasterizer->SkyCubemapReused() ? 1 : 0;
+                }
 
                 impl->cpu.skyCubemap += Impl::CpuProfile::Ms( tClouds, Impl::CpuProfile::Clock::now() );
                 impl->cpu.clouds += Impl::CpuProfile::Ms( tSky, tClouds );
@@ -2399,7 +2857,7 @@ void RTGL1::MetalDevice::DrawFrame( const RgDrawFrameInfo* pInfo )
         }
         else if( rtPath )
         {
-            impl->framebuffers->PrepareForSize( renderWidth, renderHeight, width, height );
+            impl->framebuffers->PrepareForSize( allocWidth, allocHeight, width, height );
 
             MetalBindingTable& b = impl->bindings;
             impl->framebuffers->Bind( b, impl->frameIndex );
@@ -2413,6 +2871,8 @@ void RTGL1::MetalDevice::DrawFrame( const RgDrawFrameInfo* pInfo )
                 .jitter     = { impl->uniform.jitterX, impl->uniform.jitterY },
                 .width      = renderWidth,
                 .height     = renderHeight,
+                .allocWidth  = allocWidth,
+                .allocHeight = allocHeight,
             };
 
             // draw rasterized sky to albedo before tracing primary rays
@@ -2492,11 +2952,16 @@ void RTGL1::MetalDevice::DrawFrame( const RgDrawFrameInfo* pInfo )
                     .frameIndex                          = impl->frameIndex,
                     .width                               = renderWidth,
                     .height                              = renderHeight,
+                    .allocWidth                          = allocWidth,
+                    .allocHeight                         = allocHeight,
+                    .dynScaleMin                         = dynScaleMin,
+                    .dynScaleMax                         = dynScaleMax,
                     .currentTime                         = float( pInfo->currentTime ),
                     .primaryRaysMaxAlbedoLayers          = impl->primaryRaysMaxAlbedoLayers,
                     .indirectIlluminationMaxAlbedoLayers = impl->indirectIlluminationMaxAlbedoLayers,
                     .lightmapLayerIndex                  = impl->lightmapLayerIndex,
                     .reflectRefractMaxDepth              = impl->uniform.reflectRefractMaxDepth,
+                    .indirectHalfRate                    = impl->uniform.indirectSamples == 0,
                     .volumetricMaxHistoryLength =
                         pInfo->resetHistory ? 0 : pnext::get< RgDrawFrameVolumetricParams >( *pInfo ).maxHistoryLength,
                     .globalUniform = impl->globalUniform[ impl->frameIndex ],
@@ -2551,9 +3016,15 @@ void RTGL1::MetalDevice::DrawFrame( const RgDrawFrameInfo* pInfo )
                         [ & ]( id< MTLCommandBuffer > c, id< MTLTexture > target ) {
                             if( !pInfo->disableRasterization && impl->lightmapScreenCoverage > 0 )
                             {
-                                auto classicParams   = rasterParams;
-                                classicParams.width  = uint32_t( target.width );
-                                classicParams.height = uint32_t( target.height );
+                                // (into the final image, without MetalFX: the frame's size -- the
+                                // texture is the framebuffers', bigger with dynamic resolution)
+                                const bool intoFinal =
+                                    target == impl->framebuffers->Get( FB_IMAGE_INDEX_FINAL, impl->frameIndex );
+                                auto classicParams        = rasterParams;
+                                classicParams.width       = intoFinal ? renderWidth : uint32_t( target.width );
+                                classicParams.height      = intoFinal ? renderHeight : uint32_t( target.height );
+                                classicParams.allocWidth  = intoFinal ? allocWidth : 0;
+                                classicParams.allocHeight = intoFinal ? allocHeight : 0;
                                 impl->rasterizer->DrawClassic( c,
                                                                classicParams,
                                                                target,
@@ -2736,12 +3207,13 @@ void RTGL1::MetalDevice::DrawFrame( const RgDrawFrameInfo* pInfo )
             }];
             [cmd commit];
 
-            id< MTLCommandBuffer > pc = [impl->queue commandBuffer];
+            id< MTLCommandBuffer > pc = NewCommandBuffer( impl->queue );
             pc.label                  = @"RTGL1 present";
 
             // acquire the drawable as late as possible
-            if( id< CAMetalDrawable > drawable = [impl->layer nextDrawable] )
+            if( id< CAMetalDrawable > drawable = PresentStats::Get().Next( impl->layer ) )
             {
+                PresentStats::Get().Track( drawable );
                 MTLRenderPassDescriptor* pass          = [MTLRenderPassDescriptor renderPassDescriptor];
                 pass.colorAttachments[ 0 ].texture     = drawable.texture;
                 pass.colorAttachments[ 0 ].loadAction  = MTLLoadActionDontCare;
@@ -2835,23 +3307,62 @@ void RTGL1::MetalDevice::DrawFrame( const RgDrawFrameInfo* pInfo )
         debug::Warning( "Metal profile: {:.1f} fps over the last {:.1f} s",
                         n * 1000.0 / std::max( 1.0, c.sincePrint ), c.sincePrint / 1000.0 );
         debug::Warning( "Metal profile (CPU, ms per frame): waiting for a frame slot {:.2f}, StartFrame {:.2f}, "
-                        "game + uploads {:.2f} (uploads {:.2f}, {:.0f} primitives), DrawFrame {:.2f} "
+                        "game + uploads {:.2f} (uploads {:.2f}: scene {:.2f}, {:.0f} primitives, {:.0f}k vertices), DrawFrame {:.2f} "
                         "(acceleration structures {:.2f}, path tracer encoding {:.2f}, clouds {:.2f}, "
-                        "sky cubemap {:.2f}, sky to albedo {:.2f}; {:.0f} sky draws)",
-                        c.waitFrame / n, c.startFrame / n, c.betweenFrames / n, c.uploads / n,
-                        double( c.primitives ) / n, c.drawFrame / n, c.sceneBuild / n, c.render / n,
-                        c.clouds / n, c.skyCubemap / n, c.skyAlbedo / n, double( c.skyDraws ) / n );
+                        "sky cubemap {:.2f}, sky to albedo {:.2f}; {:.0f} sky draws, sky cubemap kept {:.0f}% of frames)",
+                        c.waitFrame / n, c.startFrame / n, c.betweenFrames / n, c.uploads / n, c.sceneAdd / n,
+                        double( c.primitives ) / n, double( c.uploadVerts ) / n / 1000.0, c.drawFrame / n, c.sceneBuild / n, c.render / n,
+                        c.clouds / n, c.skyCubemap / n, c.skyAlbedo / n, double( c.skyDraws ) / n,
+                        100.0 * double( c.skyReused ) / n );
+        {
+            auto&           ps = PresentStats::Get();
+            std::lock_guard l( ps.m );
+            const double    sec = std::max( 0.001, c.sincePrint / 1000.0 );
+            debug::Warning( "Metal profile: display: {:.0f} Hz reported, sync {}; {:.1f} drawables presented a second, "
+                            "{:.1f} shown a second ({} under 10 ms apart, {} 10-20 ms, {} over 20 ms; {:.2f} ms on average), "
+                            "{} not shown; waiting for drawables {:.2f} ms a second (the longest {:.2f} ms)",
+                            1.0 / impl->RefreshInterval(), impl->layer.displaySyncEnabled ? "on" : "off",
+                            double( ps.presents ) / sec, double( ps.shown ) / sec, ps.under10, ps.under20, ps.over20,
+                            ps.shown ? ps.intervalSum / double( ps.shown ) : 0.0, ps.dropped,
+                            ps.drawableWait / sec, ps.drawableWaitMax );
+            ps.presents = ps.shown = ps.dropped = ps.under10 = ps.under20 = ps.over20 = 0;
+            ps.intervalSum = ps.drawableWait = ps.drawableWaitMax = 0;
+        }
         if( impl->scene )
         {
             const auto& st = impl->scene->lastStats;
             debug::Warning( "Metal profile: scene: {} dynamic geometries ({} triangles, {} vertices), "
-                            "{} static geometries, {} TLAS instances, {} geometry infos ({} polished)",
+                            "{} static geometries, {} TLAS instances, {} geometry infos ({} polished); "
+                            "kept: {} geometries ({} triangles) in {} pieces, {} piece rebuilds so far; "
+                            "models instanced: {} ({} kept BLAS-es, {} built so far); rebuilt each frame: {} geometries ({} triangles); "
+                            "moving geometry's BLAS-es so far: {} refitted, {} built ({} moving objects with their own, {} of them "
+                            "kept as they were this frame; {} kept so far, {} built again for tracing)",
                             st.dynamicGeometries, st.dynamicTriangles, st.dynamicVertices,
-                            st.staticGeometries, st.tlasInstances, st.geometryInfos, st.polishedGeometries );
+                            st.staticGeometries, st.tlasInstances, st.geometryInfos, st.polishedGeometries,
+                            st.stableGeometries, st.stableTriangles, st.stableCells, st.stableRebuilds,
+                            st.instancedModels, st.modelBlases, st.modelBuilds, st.volatileGeometries, st.volatileTriangles,
+                            st.dynamicRefits, st.dynamicBuilds, st.movingObjects, st.objectsKept, st.objectKeeps,
+                            st.objectPolishes );
+            debug::Warning( "Metal profile: TLAS instances: {} pieces of the map, {} objects' own, {} with see-through "
+                            "triangles ({} triangles); tracing test {}",
+                            st.pieceInstances, st.objectInstances, st.alphaInstances, st.alphaTriangles,
+                            st.tracingTest == 0   ? "off"
+                            : st.tracingTest == 1 ? "1 (see-through traced as solid)"
+                            : st.tracingTest == 2 ? "2 (the map in one piece)"
+                            : st.tracingTest == 3 ? "3 (the map in 48 m pieces)"
+                            : st.tracingTest == 4 ? "4 (still objects in the map's pieces)"
+                                                  : "5 (still objects in the map's 48 m pieces)" );
+            debug::Warning( "Metal profile: kept geometry: {} geometries ({}k vertices) not copied this frame, {} of them "
+                            "repeated without their data; {} written into the frame's buffers; the arena {}k of {}k vertices",
+                            st.retainedGeometries, st.retainedVertices / 1000, st.repeatedGeometries, st.retainedCopies,
+                            st.arenaVertices / 1000, st.arenaCapacity / 1000 );
         }
         c.waitFrame = c.startFrame = c.betweenFrames = c.uploads = c.sceneBuild = c.render = c.drawFrame = 0;
         c.clouds = c.skyCubemap = c.skyAlbedo = 0;
+        c.sceneAdd    = 0;
+        c.uploadVerts = 0;
         c.skyDraws = 0;
+        c.skyReused = 0;
         c.primitives = 0;
         c.frames     = 0;
     }
@@ -2871,6 +3382,26 @@ void RTGL1::MetalDevice::DrawFrame( const RgDrawFrameInfo* pInfo )
 
     impl->frameStarted = false;
     impl->frameIndex   = ( impl->frameIndex + 1 ) % MAX_FRAMES_IN_FLIGHT;
+}
+
+uint32_t RTGL1::MetalDevice::ThiefRepeatPrimitives( const uint64_t* ids, uint32_t count, uint8_t* repeated )
+{
+    if( !ids || !repeated || count == 0 || impl->lightmapScreenCoverage > 0.0f )
+    {
+        return 0;
+    }
+    const auto t = Impl::CpuProfile::Clock::now();
+    uint32_t   n = 0;
+    for( uint32_t i = 0; i < count; i++ )
+    {
+        repeated[ i ] = impl->sceneManager->RepeatPrimitive( ids[ i ] ) ? 1 : 0;
+        n += repeated[ i ];
+    }
+    const double ms = Impl::CpuProfile::Ms( t, Impl::CpuProfile::Clock::now() );
+    impl->cpu.uploads += ms;
+    impl->cpu.sceneAdd += ms;
+    impl->cpu.primitives += n;
+    return n;
 }
 
 void RTGL1::MetalDevice::UploadMeshPrimitive( const RgMeshInfo*          pMesh,
@@ -3023,7 +3554,19 @@ void RTGL1::MetalDevice::UploadMeshPrimitive( const RgMeshInfo*          pMesh,
     }
 
     // upload a primitive, potentially loading replacements
-    impl->sceneManager->UploadPrimitive( impl->frameIndex, mesh, prim );
+    {
+        const auto tScene = impl->cpu.enabled ? Impl::CpuProfile::Clock::now() : Impl::CpuProfile::Clock::time_point{};
+        // Thief RT (0028): repeatable later, if nothing but the scene's geometry comes of it
+        impl->scene->SetNextRepeatable( impl->lightmapScreenCoverage <= 0.0f &&
+                                        !pnext::find< RgMeshPrimitiveAttachedLightEXT >( &prim ) );
+        impl->sceneManager->UploadPrimitive( impl->frameIndex, mesh, prim );
+        impl->scene->SetNextRepeatable( false );
+        if( impl->cpu.enabled )
+        {
+            impl->cpu.sceneAdd += Impl::CpuProfile::Ms( tScene, Impl::CpuProfile::Clock::now() );
+            impl->cpu.uploadVerts += prim.vertexCount;
+        }
+    }
 
     if( impl->lightmapScreenCoverage > 0 )
     {
