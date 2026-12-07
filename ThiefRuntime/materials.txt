@@ -1,0 +1,198 @@
+# Thief RT material table: what each texture is made of.
+#
+#   class <name> <roughness 0..1> <metallic 0..1> <bump 0..2> <polish 0..1.5> [glow]
+#   <pattern> <class>        (the texture's path, as fam/city/marble: * and ? wildcards;
+#                             the first rule that matches wins)
+#   autobump <bump>          (textures no rule names: bumps from their own texels)
+#   (patterns match in any case)
+#
+# polish: the surface mirrors the room (sharp, traced reflections over its texture).
+# A rule for such a class with no / in it looks at the texture's own file name, not
+# its family's (a family named marbletex is not all marble).
+# A class named window...: its bright, warm texels glow (lit windows), this strongly.
+# A class named stained...: stained glass -- its coloured panes glow with the light
+# through them, this strongly, and throw their colour into the room; the lead stays dark.
+# A class named none: no maps (sky, water, lava, the interface).
+# Delete this file to get the defaults back; after editing it, the textures'
+# maps are made again by themselves.
+
+autobump 0.9
+
+class none        1.00 0.00 0.00 0.00
+class marble      0.35 0.00 0.10 1.20
+class tile        0.55 0.00 0.15 0.80
+class glass       0.30 0.00 0.00 1.50
+class stained     0.40 0.00 0.25 0.00 2.4
+class window      0.55 0.00 0.30 1.20 2.0
+class metal       0.45 0.80 0.50 0.35
+class blade       0.20 0.90 0.15 1.00
+class rust        0.85 0.45 0.90 0.00
+class wood        0.75 0.00 0.60 0.00
+class plaster     0.90 0.00 0.35 0.00
+class cloth       1.00 0.00 0.40 0.00
+class brick       0.90 0.00 1.00 0.00
+class stone       0.85 0.00 0.90 0.00
+class rock        0.95 0.00 1.10 0.00
+class skin        0.80 0.00 0.15 0.00
+class blood       0.25 0.00 0.40 0.70
+class windowfire  0.90 0.00 0.60 0.00 1.6
+class wallpaper   0.80 0.00 0.20 0.00
+class parquet     0.45 0.00 0.30 0.35
+
+# pools of blood: wet and thick, a soft, uneven sheen of the room
+*blood*          blood
+*/blod*          blood
+
+# no maps
+*sky*/*          none
+*/sky*           none
+*water*          none
+*lava*           none
+*acid*           none
+intrface/*       none
+book/*           none
+books/*          none
+bitmap/*         none
+mesh/txt*/*      skin
+
+# Thief II's own families (first, so the general rules below do not take them):
+# the mansions' marble floors, polished parquet, damask wallpaper and marble
+# columns; the city's windows; the Mechanists' painted iron
+fam/mbfloor/*            marble
+fam/vicm*/vic*co*        marble
+fam/artdout/blackmb      marble
+fam/rescor_2/floor*      tile
+fam/wdfloor/*            parquet
+fam/vicm*/wall*          wallpaper
+fam/rescor_2/wall0*      wallpaper
+fam/*/decwal*            wallpaper
+fam/stainglass/light*    plaster
+fam/stainglass/*         stained
+fam/newkeep/keepg*       stained
+fam/rescor_1/hothou*     glass
+fam/vicwood/solwin*      window
+fam/civicb*/*win*        window
+fam/artdmisc/adwin*      window
+fam/artdout/mlight       window
+fam/ceilpain/*           plaster
+fam/artdeco/dewal*       plaster
+fam/artdeco/dceil*       wood
+fam/artdeco/mecban       cloth
+fam/core_*/crate*        wood
+fam/core_*/creat*        wood
+fam/mech/mwallw*         wood
+fam/mech/mdebri*         rock
+fam/mech/*rust*          rust
+fam/mech/*               metal
+fam/newmech/*            metal
+
+# boarded-up, shuttered and empty windows: no glass, only wood
+*/rwind*         wood
+*/win325s*      wood
+*/winwd64s*     wood
+
+# stained glass (before the windows: WindowStain is stained glass)
+fam/*stain[0-9]*    stained
+fam/*/stain         stained
+fam/*stained*       stained
+fam/*windowstain*   stained
+fam/*rose*          stained
+fam/*/glass[0-9]*   stained
+fam/*/glasss        stained
+fam/*/sglass*       stained
+fam/*/jefglass      stained
+fam/*/panglass      stained
+fam/*/hamglass*     stained
+fam/*/keepglass*    stained
+fam/*/tpbglass*     stained
+fam/*/tbpglass*     stained
+fam/*/spiderglass   stained
+# a fireplace with its fire painted in (Assassins): the fire glows and lights the room
+# (a "window" class: its bright, warm texels glow)
+fam/rescore/firepl02   windowfire
+
+# windows: lit panes glow; other glass is glass
+*glass*          glass
+*glpries*        glass
+*glsmelt*        glass
+*/stain[0-9]*    glass
+*/rose*          glass
+*/win[0-9]*      window
+*/win[0-9]*l     window
+*/window*        window
+*/winwal*        window
+*/cfwin*         window
+*/winwd*         window
+*/winwl*         window
+
+*marb*           marble
+*/mar[0-9]*      marble
+*marwal*         marble
+*greenmar*       marble
+*/keeperz/floor007  tile
+*tile*           tile
+*mosaic*         tile
+# the player's sword: a polished steel blade
+*/swordbl*       blade
+*/bladesp*       blade
+*rust*           rust
+*iron*           metal
+*bronz*          metal
+*broz*           metal
+*brss*           metal
+*brass*          metal
+*metal*          metal
+*gird*           metal
+*grate*          metal
+*grat*           metal
+*gear*           metal
+*pipe*           metal
+*plate*          metal
+*steel*          metal
+*copper*         metal
+*gold*           metal
+*wood*           wood
+*/wd*            wood
+*plank*          wood
+*plnk*           wood
+*parkay*         wood
+*wgrain*         wood
+*beam*           wood
+*bark*           wood
+*door*           wood
+*book*           wood
+*carp*           cloth
+*rug*            cloth
+*curtain*        cloth
+*banner*         cloth
+*cloth*          cloth
+*stuc*           plaster
+*plas*           plaster
+*paper*          plaster
+*cement*         plaster
+*bric*           brick
+*brik*           brick
+*brick*          brick
+*rock*           rock
+*cave*           rock
+*crag*           rock
+*/roc[0-9]*      rock
+*stone*          stone
+*stn*            stone
+*cobb*           stone
+*cobl*           stone
+*granit*         stone
+*granw*          stone
+*hewn*           stone
+*slab*           stone
+*wall*           stone
+*ledge*          stone
+*floor*          stone
+
+# what is left of a family of rough walls: as its walls (after every rule
+# above, so its marble, tiles, wood and metal are still those)
+*/cave/*         rock
+*/rubble/*       rock
+*/mine/*         rock
+*/sewer/*        brick
+*/sewer2/*       brick

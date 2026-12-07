@@ -1,0 +1,1387 @@
+// Copyright (c) 2020-2021 Sultim Tsyrendashiev
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+#include "VulkanDevice.h"
+
+#include <algorithm>
+#include <cstring>
+#include <regex>
+
+#include "HaltonSequence.h"
+#include "JsonParser.h"
+#include "RenderResolutionHelper.h"
+#include "RgException.h"
+#include "DX12_Interop.h"
+
+#include "Generated/ShaderCommonC.h"
+
+#ifdef RG_USE_DX12
+#include <d3d12.h>
+#endif
+
+namespace
+{
+
+VkSurfaceKHR GetSurfaceFromUser( VkInstance instance, const RgInstanceCreateInfo& info )
+{
+    using namespace RTGL1;
+
+    VkSurfaceKHR surface;
+    VkResult     r;
+
+
+#ifdef RG_USE_SURFACE_WIN32
+    if( info.pWin32SurfaceInfo != nullptr )
+    {
+        VkWin32SurfaceCreateInfoKHR win32Info = {
+            .sType     = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
+            .hinstance = info.pWin32SurfaceInfo->hinstance,
+            .hwnd      = info.pWin32SurfaceInfo->hwnd,
+        };
+
+        r = vkCreateWin32SurfaceKHR( instance, &win32Info, nullptr, &surface );
+        VK_CHECKERROR( r );
+
+        return surface;
+    }
+#else
+    if( info.pWin32SurfaceInfo != nullptr )
+    {
+        throw RgException( RG_RESULT_WRONG_FUNCTION_ARGUMENT,
+                           "pWin32SurfaceInfo is specified, but the library wasn't built with "
+                           "RG_USE_SURFACE_WIN32 option" );
+    }
+#endif // RG_USE_SURFACE_WIN32
+
+
+#ifdef RG_USE_SURFACE_METAL
+    if( info.pMetalSurfaceCreateInfo != nullptr )
+    {
+        VkMetalSurfaceCreateInfoEXT metalInfo = {};
+        metalInfo.sType                       = VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT;
+        metalInfo.pLayer                      = info.pMetalSurfaceCreateInfo->pLayer;
+
+        r = vkCreateMetalSurfaceEXT( instance, &metalInfo, nullptr, &surface );
+        VK_CHECKERROR( r );
+
+        return surface;
+    }
+#else
+    if( info.pMetalSurfaceCreateInfo != nullptr )
+    {
+        throw RgException( RG_RESULT_WRONG_FUNCTION_ARGUMENT,
+                           "pMetalSurfaceCreateInfo is specified, but the library wasn't built "
+                           "with RG_USE_SURFACE_METAL option" );
+    }
+#endif // RG_USE_SURFACE_METAL
+
+
+#ifdef RG_USE_SURFACE_WAYLAND
+    if( info.pWaylandSurfaceCreateInfo != nullptr )
+    {
+        VkWaylandSurfaceCreateInfoKHR wlInfo = {};
+        wlInfo.sType                         = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR;
+        wlInfo.display                       = info.pWaylandSurfaceCreateInfo->display;
+        wlInfo.surface                       = info.pWaylandSurfaceCreateInfo->surface;
+
+        r = ( instance, &wlInfo, nullptr, &surface );
+        VK_CHECKERROR( r );
+
+        return surface;
+    }
+#else
+    if( info.pWaylandSurfaceCreateInfo != nullptr )
+    {
+        throw RgException( RG_RESULT_WRONG_FUNCTION_ARGUMENT,
+                           "pWaylandSurfaceCreateInfo is specified, but the library wasn't built "
+                           "with RG_USE_SURFACE_WAYLAND option" );
+    }
+#endif // RG_USE_SURFACE_WAYLAND
+
+
+#ifdef RG_USE_SURFACE_XCB
+    if( info.pXcbSurfaceCreateInfo != nullptr )
+    {
+        VkXcbSurfaceCreateInfoKHR xcbInfo = {};
+        xcbInfo.sType                     = VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR;
+        xcbInfo.connection                = info.pXcbSurfaceCreateInfo->connection;
+        xcbInfo.window                    = info.pXcbSurfaceCreateInfo->window;
+
+        r = vkCreateXcbSurfaceKHR( instance, &xcbInfo, nullptr, &surface );
+        VK_CHECKERROR( r );
+
+        return surface;
+    }
+#else
+    if( info.pXcbSurfaceCreateInfo != nullptr )
+    {
+        throw RgException( RG_RESULT_WRONG_FUNCTION_ARGUMENT,
+                           "pXcbSurfaceCreateInfo is specified, but the library wasn't built with "
+                           "RG_USE_SURFACE_XCB option" );
+    }
+#endif // RG_USE_SURFACE_XCB
+
+
+#ifdef RG_USE_SURFACE_XLIB
+    if( info.pXlibSurfaceCreateInfo != nullptr )
+    {
+        VkXlibSurfaceCreateInfoKHR xlibInfo = {};
+        xlibInfo.sType                      = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR;
+        xlibInfo.dpy                        = info.pXlibSurfaceCreateInfo->dpy;
+        xlibInfo.window                     = info.pXlibSurfaceCreateInfo->window;
+
+        r = vkCreateXlibSurfaceKHR( instance, &xlibInfo, nullptr, &surface );
+        VK_CHECKERROR( r );
+
+        return surface;
+    }
+#else
+    if( info.pXlibSurfaceCreateInfo != nullptr )
+    {
+        throw RgException( RG_RESULT_WRONG_FUNCTION_ARGUMENT,
+                           "pXlibSurfaceCreateInfo is specified, but the library wasn't built with "
+                           "RG_USE_SURFACE_XLIB option" );
+    }
+#endif // RG_USE_SURFACE_XLIB
+
+
+    throw RgException( RG_RESULT_WRONG_FUNCTION_ARGUMENT, "Surface info wasn't specified" );
+}
+
+auto ValidateGUID( const char* pAppGuid ) -> std::string
+{
+    const auto guidRegex =
+        std::regex{ "^[{]?[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}[}]?$" };
+
+    if( !pAppGuid || pAppGuid[ 0 ] == '\0' )
+    {
+        throw RTGL1::RgException(
+            RG_RESULT_WRONG_FUNCTION_ARGUMENT,
+            "Application GUID wasn't provided. Generate and specify it to use DLSS." );
+    }
+
+    if( !std::regex_match( pAppGuid, guidRegex ) )
+    {
+        throw RTGL1::RgException( RG_RESULT_WRONG_FUNCTION_ARGUMENT,
+                                  "Provided application GUID is not GUID. Generate and specify "
+                                  "correct  GUID to use DLSS." );
+    }
+
+    return pAppGuid;
+}
+
+} // anonymous namespace
+
+
+namespace RTGL1
+{
+
+auto g_libConfig = std::optional< LibraryConfig >{};
+
+auto LibConfig() -> const LibraryConfig&
+{
+    if( !g_libConfig )
+    {
+        assert( 0 ); // reading before init
+        static auto def = LibraryConfig{};
+        return def;
+    }
+    return *g_libConfig;
+}
+
+auto g_ovrdFolder = std::filesystem::path{}; // hack
+
+}
+
+
+RTGL1::VulkanDevice::VulkanDevice( const RgInstanceCreateInfo* info )
+    : instance( VK_NULL_HANDLE )
+    , device( VK_NULL_HANDLE )
+    , surface( VK_NULL_HANDLE )
+    , frameId( 1 )
+    , waitForOutOfFrameFence( false )
+    , ovrdFolder{ Utils::SafeCstr( info->pOverrideFolderPath ) }
+    , debugMessenger( VK_NULL_HANDLE )
+    , userPrint{ std::make_unique< UserPrint >( info->pfnPrint, info->pUserPrintData ) }
+    , rayCullBackFacingTriangles( info->rayCullBackFacingTriangles )
+    , previousFrameTime( -1.0 / 60.0 )
+    , currentFrameTime( 0 )
+    , appGuid{ ValidateGUID( info->pAppGUID ) }
+{
+    g_ovrdFolder = ovrdFolder;
+
+    g_libConfig = json_parser::ReadFileAs< LibraryConfig >( ovrdFolder / "RTGL1.json" )
+                      .value_or( LibraryConfig{} );
+
+
+    ValidateAndOverrideCreateInfo( info );
+
+
+    // init vulkan instance
+    CreateInstance( *info );
+
+
+    // clang-format off
+
+
+    // create VkSurfaceKHR using user's function
+    surface = GetSurfaceFromUser( instance, *info );
+#ifdef RG_USE_SURFACE_WIN32
+    if( info->pWin32SurfaceInfo && info->pWin32SurfaceInfo->hwnd )
+    {
+        dxgi::SetHwnd( info->pWin32SurfaceInfo->hwnd );
+    }
+#endif
+
+
+    // create selected physical device
+    physDevice = std::make_shared< PhysicalDevice >( instance );
+    queues     = std::make_shared< Queues >( physDevice->Get(), surface );
+
+    // create vulkan device and set extension function pointers
+    CreateDevice();
+
+    CreateSyncPrimitives();
+
+    // set device
+    queues->SetDevice( device );
+
+
+    memAllocator = std::make_shared< MemoryAllocator >( 
+        instance, 
+        device, 
+        physDevice );
+
+    cmdManager = std::make_shared< CommandBufferManager >( 
+        device, 
+        queues );
+
+#ifdef __APPLE__
+    // the Metal renderer behind the Vulkan calls (MetalBridge.mm / MetalNative.mm)
+    if( !Metal::Init( device, cmdManager ) && MetalNative::Enabled() )
+    {
+        throw RgException( RG_RESULT_GRAPHICS_API_ERROR, "Couldn't start the Metal renderer" );
+    }
+#endif
+
+    uniform = std::make_shared< GlobalUniform >( 
+        device, 
+        memAllocator );
+    
+    framebuffers = std::make_shared< Framebuffers >( 
+        device, 
+        physDevice->Get(), 
+        memAllocator, 
+        cmdManager,
+        *info );
+
+    swapchain = std::make_shared< Swapchain >(
+        device, 
+        surface, 
+        physDevice->Get(), 
+        cmdManager,
+        memAllocator,
+        framebuffers,
+        nvDlss3dx12,
+        amdFsr3dx12,
+        physDevice->GetLUID() );
+    
+#ifdef RG_USE_IMGUI
+    if( LibConfig().developerMode && LibConfig().debugWindows )
+#else
+    // built without the ImGui debug windows (macOS): no developer UI
+    if( false )
+#endif
+    {
+        debugWindows = std::make_shared< DebugWindows >( 
+            instance,
+            physDevice->Get(),
+            device,
+            queues->GetIndexGraphics(),
+            queues->GetGraphics(),
+            cmdManager );
+        debugWindows->Init( debugWindows );
+        debugWindows->SetIniFilename( ovrdFolder / "imgui.ini" );
+
+        devmode = std::make_unique<Devmode>();
+        if( auto loaded =
+                json_parser::ReadFileAs< DevmodeSettings >( ovrdFolder / "devmode_settings.json" ) )
+        {
+            // ApplyDevmodeSettings is in VulkanDevice_Dev.cpp anonymous namespace — call via
+            // a small public helper instead.
+            Dev_LoadSettings( *loaded );
+        }
+
+        observer = std::make_unique< FolderObserver >( ovrdFolder );
+    }
+
+    // for world samplers with modifyable lod biad
+    worldSamplerManager = std::make_shared< SamplerManager >( device, 8, info->textureSamplerForceMinificationFilterLinear );
+    genericSamplerManager = std::make_shared< SamplerManager >( device, 0, info->textureSamplerForceMinificationFilterLinear );
+
+    restirBuffers = std::make_shared< RestirBuffers >( 
+        device, 
+        memAllocator );
+
+    blueNoise = std::make_shared< BlueNoise >(
+        device,
+        ovrdFolder / "BlueNoise_LDR_RGBA_128.ktx2", 
+        memAllocator, 
+        *cmdManager );
+
+    // Doom64-RT: decide the texture-array size before anything allocates it.
+    InitTextureCountMax( physDevice->Get() );
+
+    textureManager = std::make_shared< TextureManager >(
+        device, 
+        memAllocator, 
+        worldSamplerManager,
+        cmdManager,
+        ovrdFolder / "WaterNormal_n.ktx2",
+        ovrdFolder / "DirtMask.ktx2",
+        ovrdFolder / "SceneBuildWarning.ktx2",
+        info->pbrTextureSwizzling,
+        !!info->textureSamplerForceNormalMapFilterLinear );
+
+    textureMetaManager = std::make_shared< TextureMetaManager >(
+        ovrdFolder / DATABASE_FOLDER );
+
+    sceneMetaManager = std::make_shared< SceneMetaManager >(
+        ovrdFolder / DATABASE_FOLDER / "scenes.json" );
+
+    cubemapManager = std::make_shared< CubemapManager >(
+        device, 
+        memAllocator, 
+        genericSamplerManager, 
+        *cmdManager );
+
+    shaderManager = std::make_shared< ShaderManager >( 
+        device, 
+        ovrdFolder / SHADERS_FOLDER,
+        m_supportsRayQueryAndPositionFetch );
+
+    scene = std::make_shared< Scene >(
+        device, 
+        *physDevice,
+        memAllocator, 
+        cmdManager, 
+        *uniform, 
+        *shaderManager,
+        info->replacementsMaxVertexCount,
+        info->dynamicMaxVertexCount,
+        info->allowTexCoordLayer1,
+        info->allowTexCoordLayer2,
+        info->allowTexCoordLayer3);
+
+    sceneImportExport = std::make_shared< SceneImportExport >(
+        ovrdFolder / SCENES_FOLDER,
+        ovrdFolder / REPLACEMENTS_FOLDER,
+        *info );
+
+    tonemapping = std::make_shared< Tonemapping >(
+        device, 
+        framebuffers, 
+        shaderManager, 
+        uniform, 
+        memAllocator );
+
+    volumetric = std::make_shared< Volumetric >( 
+        device,
+        *cmdManager,
+        *memAllocator,
+        *shaderManager,
+        *uniform,
+        *blueNoise,
+        *framebuffers );
+
+    rasterizer = std::make_shared< Rasterizer >( 
+        device,
+        physDevice->Get(),
+        *shaderManager,
+        textureManager,
+        *uniform,
+        *genericSamplerManager,
+        *tonemapping,
+        *volumetric,
+        memAllocator,
+        framebuffers,
+        cmdManager,
+        *info );
+
+    portalList = std::make_shared< PortalList >( 
+        device,
+        memAllocator );
+
+    lightManager = std::make_shared< LightManager >( 
+        device, 
+        memAllocator );
+
+    lightGrid = std::make_shared< LightGrid >(
+        device,
+        shaderManager, 
+        uniform, 
+        blueNoise, 
+        lightManager );
+
+    rtPipeline = std::make_shared< RayTracingPipeline >( 
+        device,
+        physDevice,
+        memAllocator,
+        *shaderManager,
+        *scene,
+        *uniform,
+        *textureManager,
+        *framebuffers,
+        *restirBuffers,
+        *blueNoise,
+        *lightManager,
+        *cubemapManager,
+        *rasterizer->GetRenderCubemap(),
+        *portalList,
+        *volumetric,
+        *info );
+
+    pathTracer = std::make_shared< PathTracer >( 
+        device,
+        rtPipeline );
+
+    imageComposition = std::make_shared< ImageComposition >(
+        device, 
+        memAllocator, 
+        framebuffers, 
+        *shaderManager, 
+        *uniform, 
+        *tonemapping );
+
+    bloom = std::make_shared< Bloom >( 
+        device,
+        framebuffers,
+        *shaderManager,
+        *uniform,
+        *textureManager,
+        *tonemapping );
+
+    amdFsr2 = FSR2::MakeInstance( 
+        device, 
+        physDevice->Get() );
+
+#ifdef RG_USE_NATIVE_DLSS2
+    nvDlss2 = DLSS2::MakeInstance(
+        instance,
+        device,
+        physDevice->Get(),
+        appGuid.c_str() );
+    // Ray Reconstruction shares NGX init owned by DLSS2
+    nvDlssRr = DLSSRR::MakeInstance( device, nvDlss2.get() );
+#elif defined( __APPLE__ )
+    // the MetalFX denoiser (DLSSRR_Metal.mm)
+    nvDlssRr = DLSSRR::MakeInstance( device, nullptr );
+#endif
+
+    sharpening = std::make_shared< Sharpening >( 
+        device, 
+        framebuffers, 
+        shaderManager );
+
+    denoiser = std::make_shared< Denoiser >(
+        device, 
+        framebuffers, 
+        *shaderManager,
+        *uniform );
+
+    effectWipe = std::make_shared< EffectWipe >(
+        device, 
+        *framebuffers, 
+        *uniform, 
+        *blueNoise, 
+        *shaderManager, 
+        info->effectWipeIsUsed );
+
+
+    // clang-format on
+
+
+#define CONSTRUCT_SIMPLE_EFFECT( T ) \
+    std::make_shared< T >( device, *shaderManager, *framebuffers, *uniform )
+
+    effectRadialBlur          = CONSTRUCT_SIMPLE_EFFECT( EffectRadialBlur );
+    effectChromaticAberration = CONSTRUCT_SIMPLE_EFFECT( EffectChromaticAberration );
+    effectInverseBW           = CONSTRUCT_SIMPLE_EFFECT( EffectInverseBW );
+    effectHueShift            = CONSTRUCT_SIMPLE_EFFECT( EffectHueShift );
+    effectNightVision         = CONSTRUCT_SIMPLE_EFFECT( EffectNightVision );
+    effectDistortedSides      = CONSTRUCT_SIMPLE_EFFECT( EffectDistortedSides );
+    effectWaves               = CONSTRUCT_SIMPLE_EFFECT( EffectWaves );
+    effectColorTint           = CONSTRUCT_SIMPLE_EFFECT( EffectColorTint );
+    effectTeleport            = CONSTRUCT_SIMPLE_EFFECT( EffectTeleport );
+    effectCrtDemodulateEncode = CONSTRUCT_SIMPLE_EFFECT( EffectCrtDemodulateEncode );
+    effectCrtDecode           = CONSTRUCT_SIMPLE_EFFECT( EffectCrtDecode );
+    effectVHS                 = CONSTRUCT_SIMPLE_EFFECT( EffectVHS );
+    effectDither              = CONSTRUCT_SIMPLE_EFFECT( EffectDither );
+#undef SIMPLE_EFFECT_CONSTRUCTOR_PARAMS
+    {
+        VkDescriptorSetLayout layout[] = {
+            framebuffers->GetDescSetLayout(),
+            uniform->GetDescSetLayout(),
+            imageComposition->GetLpmDescSetLayout(),
+        };
+        effectHDRPrepare = std::make_shared< EffectHDRPrepare >( device, *shaderManager, layout );
+    }
+
+
+    shaderManager->Subscribe( denoiser );
+    shaderManager->Subscribe( imageComposition );
+    shaderManager->Subscribe( rasterizer );
+    shaderManager->Subscribe( volumetric );
+    shaderManager->Subscribe( rtPipeline );
+    shaderManager->Subscribe( lightGrid );
+    shaderManager->Subscribe( tonemapping );
+    shaderManager->Subscribe( scene->GetVertexPreprocessing() );
+    shaderManager->Subscribe( bloom );
+    shaderManager->Subscribe( sharpening );
+    shaderManager->Subscribe( effectWipe );
+    shaderManager->Subscribe( effectRadialBlur );
+    shaderManager->Subscribe( effectChromaticAberration );
+    shaderManager->Subscribe( effectInverseBW );
+    shaderManager->Subscribe( effectHueShift );
+    shaderManager->Subscribe( effectNightVision );
+    shaderManager->Subscribe( effectDistortedSides );
+    shaderManager->Subscribe( effectWaves );
+    shaderManager->Subscribe( effectColorTint );
+    shaderManager->Subscribe( effectTeleport );
+    shaderManager->Subscribe( effectCrtDemodulateEncode );
+    shaderManager->Subscribe( effectCrtDecode );
+    shaderManager->Subscribe( effectVHS );
+    shaderManager->Subscribe( effectDither );
+    shaderManager->Subscribe( effectHDRPrepare );
+
+    framebuffers->Subscribe( rasterizer );
+    framebuffers->Subscribe( restirBuffers );
+    if( amdFsr2 )
+    {
+        framebuffers->Subscribe( amdFsr2 );
+    }
+
+    if( observer )
+    {
+        observer->Subscribe( textureManager );
+        observer->Subscribe( textureMetaManager );
+        observer->Subscribe( sceneMetaManager );
+        observer->Subscribe( sceneImportExport );
+    }
+
+#ifdef __APPLE__
+    // translate every compute shader to Metal now, not at the first frame
+    Metal::PrepareAllPipelines();
+#endif
+}
+
+RTGL1::VulkanDevice::~VulkanDevice()
+{
+    vkDeviceWaitIdle( device );
+
+    // Doom64-RT: MUST be destroyed here, in the body, while the VkDevice is
+    // alive -- NRDIntegration's teardown calls back into the device through
+    // NRI (destroy pipelines / free pools / unwrap the device). Every other
+    // subsystem is reset explicitly below for the same reason; this one was
+    // missed, so its IMPLICIT member destructor ran after vkDestroyDevice and
+    // NRI dispatched into a dead device -- an access violation inside
+    // nvoglv64.dll on every quit with rt_nrd enabled (CrashReport.zip,
+    // 2026-08-17, stack: RTGL1 -> NRI -> driver). The wait-idle above makes
+    // the destroy safe despite autoWaitForIdle being off.
+    nrdDenoiser.reset();
+
+    if( devmode )
+    {
+        Dev_SaveSettings( true );
+    }
+
+    observer.reset();
+    physDevice.reset();
+    queues.reset();
+    swapchain.reset();
+    cmdManager.reset();
+    framebuffers.reset();
+    restirBuffers.reset();
+    volumetric.reset();
+    fluid.reset();
+    tonemapping.reset();
+    imageComposition.reset();
+    bloom.reset();
+    amdFsr2.reset();
+    amdFsr3dx12.reset();
+    nvDlssRr.reset();
+    nvDlss2.reset();
+    nvDlss3dx12.reset();
+    sharpening.reset();
+    effectWipe.reset();
+    effectRadialBlur.reset();
+    effectChromaticAberration.reset();
+    effectInverseBW.reset();
+    effectHueShift.reset();
+    effectNightVision.reset();
+    effectDistortedSides.reset();
+    effectWaves.reset();
+    effectColorTint.reset();
+    effectTeleport.reset();
+    effectCrtDemodulateEncode.reset();
+    effectCrtDecode.reset();
+    effectVHS.reset();
+    effectDither.reset();
+    effectHDRPrepare.reset();
+    denoiser.reset();
+    uniform.reset();
+    scene.reset();
+    sceneImportExport.reset();
+    shaderManager.reset();
+    rtPipeline.reset();
+    pathTracer.reset();
+#ifdef __APPLE__
+    Metal::Shutdown();
+#endif
+    rasterizer.reset();
+    portalList.reset();
+    lightManager.reset();
+    lightGrid.reset();
+    worldSamplerManager.reset();
+    genericSamplerManager.reset();
+    blueNoise.reset();
+    textureManager.reset();
+    textureMetaManager.reset();
+    sceneMetaManager.reset();
+    cubemapManager.reset();
+    debugWindows.reset();
+    devmode.reset();
+    memAllocator.reset();
+
+    vkDestroySurfaceKHR( instance, surface, nullptr );
+    DestroySyncPrimitives();
+
+    dxgi::Destroy();
+
+    DestroyDevice();
+    DestroyInstance();
+}
+
+VKAPI_ATTR VkBool32 VKAPI_CALL
+    DebugMessengerCallback( VkDebugUtilsMessageSeverityFlagBitsEXT      messageSeverity,
+                            VkDebugUtilsMessageTypeFlagsEXT             messageType,
+                            const VkDebugUtilsMessengerCallbackDataEXT* pCallbackData,
+                            void*                                       pUserData )
+{
+    if( pUserData == nullptr )
+    {
+        return VK_FALSE;
+    }
+
+
+    // DLSS: ignore error 'VUID-VkCuLaunchInfoNVX-paramCount-arraylength' - 'paramCount must be
+    // greater than 0'
+    if( pCallbackData->messageIdNumber == 2044605652 )
+    {
+        return VK_FALSE;
+    }
+    if( pCallbackData->messageIdNumber == 1616057594 )
+    {
+        // VK_KHR_ray_tracing_position_fetch
+        //      ignore error 'VUID-VkShaderModuleCreateInfo-pCode-08739'
+        //      vkCreateShaderModule(): SPIR-V has Capability (RayQueryPositionFetchKHR) declared,
+        //      but this is not supported by Vulkan.
+        // -- but it just works...
+        if( strstr( pCallbackData->pMessage, "RayQueryPositionFetchKHR" ) != nullptr )
+        {
+            static bool once = true;
+            if( once )
+            {
+                once = false;
+                RTGL1::debug::Warning( "Ignoring Vulkan Validation Error: {}",
+                                       pCallbackData->pMessage );
+            }
+
+            return VK_FALSE;
+        }
+    }
+    if( pCallbackData->messageIdNumber == 688222058 )
+    {
+        // Rasterization viewport / scissors in ray tracing
+        //      ignore error 'VUID-vkCmdTraceRaysKHR-None-08608'
+        //      vkCmdTraceRaysKHR(): VkPipeline [Ray tracing pipeline] doesn't set up
+        //      VK_DYNAMIC_STATE_VIEWPORT|VK_DYNAMIC_STATE_SCISSOR, but it calls the related dynamic
+        //      state setting commands
+        // -- after updating Vulkan SDK, it now reports this in primary rays, after applying
+        //    rasterization to a fluid image
+        if( strstr( pCallbackData->pMessage, "vkCmdTraceRaysKHR" ) )
+        {
+            static bool once = true;
+            if( once )
+            {
+                once = false;
+                RTGL1::debug::Warning( "Ignoring Vulkan Validation Error: {}",
+                                       pCallbackData->pMessage );
+            }
+
+            return VK_FALSE;
+        }
+    }
+
+
+    const char*            msg;
+    RgMessageSeverityFlags severity = 0;
+
+    if( messageSeverity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT )
+    {
+        msg = "Vulkan::VERBOSE::[%d][%s]\n%s\n\n";
+        severity |= RG_MESSAGE_SEVERITY_VERBOSE;
+    }
+    else if( messageSeverity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT )
+    {
+        msg = "Vulkan::INFO::[%d][%s]\n%s\n\n";
+        severity |= RG_MESSAGE_SEVERITY_INFO;
+    }
+    else if( messageSeverity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT )
+    {
+        msg = "Vulkan::WARNING::[%d][%s]\n%s\n\n";
+        severity |= RG_MESSAGE_SEVERITY_WARNING;
+    }
+    else if( messageSeverity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT )
+    {
+        msg = "Vulkan::ERROR::[%d][%s]\n%s\n\n";
+        severity |= RG_MESSAGE_SEVERITY_ERROR;
+    }
+    else
+    {
+        msg = "Vulkan::[%d][%s]\n%s\n\n";
+        severity |= RG_MESSAGE_SEVERITY_INFO;
+    }
+
+    char buf[ 1024 ];
+    snprintf( buf,
+              std::size( buf ),
+              msg,
+              pCallbackData->messageIdNumber,
+              pCallbackData->pMessageIdName,
+              pCallbackData->pMessage );
+
+    auto* device = static_cast< RTGL1::VulkanDevice* >( pUserData );
+    device->Print( buf, severity );
+
+    return VK_FALSE;
+}
+
+void RTGL1::VulkanDevice::CreateInstance( const RgInstanceCreateInfo& info )
+{
+    std::vector< const char* > layerNames;
+
+    if( LibConfig().vulkanValidation )
+    {
+        layerNames.push_back( "VK_LAYER_KHRONOS_validation" );
+    }
+
+    if( LibConfig().fpsMonitor )
+    {
+        layerNames.push_back( "VK_LAYER_LUNARG_monitor" );
+    }
+
+    auto supportedInstanceExtensions = std::vector< VkExtensionProperties >{};
+    {
+        uint32_t count = 0;
+        if( vkEnumerateInstanceExtensionProperties( nullptr, &count, nullptr ) == VK_SUCCESS )
+        {
+            supportedInstanceExtensions.resize( count );
+            vkEnumerateInstanceExtensionProperties(
+                nullptr, &count, supportedInstanceExtensions.data() );
+        }
+    }
+    auto l_supported = [ &supportedInstanceExtensions ]( const char* target ) {
+        return std::ranges::any_of( supportedInstanceExtensions,
+                                    [ & ]( const VkExtensionProperties& s ) {
+                                        return std::strcmp( s.extensionName, target ) == 0;
+                                    } );
+    };
+
+    auto extensions = std::vector{
+        VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
+        VK_KHR_SURFACE_EXTENSION_NAME,
+        VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME,
+
+#ifdef RG_USE_SURFACE_WIN32
+        VK_KHR_WIN32_SURFACE_EXTENSION_NAME,
+#endif // RG_USE_SURFACE_WIN32
+
+#ifdef RG_USE_SURFACE_METAL
+        VK_EXT_METAL_SURFACE_EXTENSION_NAME,
+#endif // RG_USE_SURFACE_METAL
+
+#ifdef RG_USE_SURFACE_WAYLAND
+        VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME,
+#endif // RG_USE_SURFACE_WAYLAND
+
+#ifdef RG_USE_SURFACE_XCB
+        VK_KHR_XCB_SURFACE_EXTENSION_NAME,
+#endif // RG_USE_SURFACE_XCB
+
+#ifdef RG_USE_SURFACE_XLIB
+        VK_KHR_XLIB_SURFACE_EXTENSION_NAME,
+#endif // RG_USE_SURFACE_XLIB
+
+#ifdef RG_USE_DX12
+        VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME,
+#endif
+    };
+
+    if( auto d = DLSS2::RequiredVulkanExtensions_Instance() )
+    {
+        for( const char* dlssExt : d.value() )
+        {
+            extensions.push_back( dlssExt );
+        }
+    }
+
+    if( LibConfig().vulkanValidation )
+    {
+        extensions.push_back( VK_EXT_DEBUG_UTILS_EXTENSION_NAME );
+        extensions.push_back( VK_EXT_DEBUG_REPORT_EXTENSION_NAME );
+    }
+
+    for( const char* ext : extensions )
+    {
+        if( !l_supported( ext ) )
+        {
+            throw RgException{ RG_RESULT_ERROR_NO_VULKAN_EXTENSION,
+                               "VkInstance extension is not supported: " + std::string{ ext } };
+        }
+    }
+
+
+    auto appInfo = VkApplicationInfo{
+        .sType            = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName = info.pAppName,
+        .pEngineName      = "RTGL1",
+        .apiVersion       = VK_API_VERSION_1_2,
+    };
+
+    auto instanceInfo = VkInstanceCreateInfo{
+        .sType                   = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo        = &appInfo,
+        .enabledLayerCount       = static_cast< uint32_t >( layerNames.size() ),
+        .ppEnabledLayerNames     = layerNames.data(),
+        .enabledExtensionCount   = static_cast< uint32_t >( extensions.size() ),
+        .ppEnabledExtensionNames = extensions.data(),
+    };
+
+    VkResult r = vkCreateInstance( &instanceInfo, nullptr, &instance );
+    VK_CHECKERROR( r );
+
+    // Doom64-RT: retained for NRD/NRI (NrdDenoiser) -- NRI wraps this instance
+    // and must be told exactly which extensions it was created with.
+    vkEnabledInstanceExtensions.assign( extensions.begin(), extensions.end() );
+
+
+    if( LibConfig().vulkanValidation )
+    {
+        InitInstanceExtensionFunctions_DebugUtils( instance );
+
+        // init debug utilsdebugMessenger
+        VkDebugUtilsMessengerCreateInfoEXT debugMessengerInfo = {
+            .sType           = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
+            .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
+                               VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
+            .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+                           VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+                           VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT,
+            .pfnUserCallback = DebugMessengerCallback,
+            .pUserData       = static_cast< void* >( this ),
+        };
+
+        r = svkCreateDebugUtilsMessengerEXT(
+            instance, &debugMessengerInfo, nullptr, &debugMessenger );
+        VK_CHECKERROR( r );
+    }
+}
+
+// to avoid verbose static_cast
+static void* selectPtr( bool condition, void* a, void* b )
+{
+    return condition ? a : b;
+}
+
+// TODO: remove global var
+namespace RTGL1
+{
+bool g_supportsPositionFetch = false;
+}
+
+void RTGL1::VulkanDevice::CreateDevice()
+{
+    auto supportedDeviceExtensions = std::vector< VkExtensionProperties >{};
+    {
+        uint32_t count = 0;
+        if( vkEnumerateDeviceExtensionProperties( physDevice->Get(), nullptr, &count, nullptr ) ==
+            VK_SUCCESS )
+        {
+            supportedDeviceExtensions.resize( count );
+            vkEnumerateDeviceExtensionProperties(
+                physDevice->Get(), nullptr, &count, supportedDeviceExtensions.data() );
+        }
+    }
+    auto l_supported = [ &supportedDeviceExtensions ]( const char* target ) {
+        return std::ranges::any_of( supportedDeviceExtensions,
+                                    [ & ]( const VkExtensionProperties& s ) {
+                                        return std::strcmp( s.extensionName, target ) == 0;
+                                    } );
+    };
+
+
+    // The path tracer casts its rays with ray queries from compute shaders (the model Metal
+    // uses), so ray queries are required. Position fetch is optional: the fluid particles no
+    // longer need it (the hit's normal comes from extra rays), so they only need ray queries.
+    bool supportsPositionFetch = false;
+    m_supportsRayQueryAndPositionFetch = false;
+    {
+        if( physDevice->SupportsRayQuery() && l_supported( VK_KHR_RAY_QUERY_EXTENSION_NAME ) )
+        {
+            m_supportsRayQueryAndPositionFetch = true;
+
+            if( physDevice->SupportsPositionFetch() &&
+                l_supported( VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME ) )
+            {
+                supportsPositionFetch = true;
+            }
+        }
+    }
+    g_supportsPositionFetch = supportsPositionFetch;
+
+
+    VkPhysicalDeviceFeatures features = {
+        .robustBufferAccess                      = 1,
+        .fullDrawIndexUint32                     = 1,
+        .imageCubeArray                          = 1,
+        .independentBlend                        = 1,
+        .geometryShader                          = 0,
+        .tessellationShader                      = 0,
+        .sampleRateShading                       = 0,
+        .dualSrcBlend                            = 0,
+        .logicOp                                 = 1,
+        .multiDrawIndirect                       = 1,
+        .drawIndirectFirstInstance               = 1,
+        .depthClamp                              = 1,
+        .depthBiasClamp                          = 1,
+        .fillModeNonSolid                        = 0,
+        .depthBounds                             = 1,
+        .wideLines                               = 0,
+        .largePoints                             = 0,
+        .alphaToOne                              = 0,
+        .multiViewport                           = 1,
+        .samplerAnisotropy                       = 1,
+        .textureCompressionETC2                  = 0,
+        .textureCompressionASTC_LDR              = 0,
+        .textureCompressionBC                    = 0,
+        .occlusionQueryPrecise                   = 0,
+        .pipelineStatisticsQuery                 = 1,
+        .vertexPipelineStoresAndAtomics          = 1,
+        .fragmentStoresAndAtomics                = 1,
+        .shaderTessellationAndGeometryPointSize  = 1,
+        .shaderImageGatherExtended               = 1,
+        .shaderStorageImageExtendedFormats       = 1,
+        .shaderStorageImageMultisample           = 0,
+        .shaderStorageImageReadWithoutFormat     = 1,
+        .shaderStorageImageWriteWithoutFormat    = 1,
+        .shaderUniformBufferArrayDynamicIndexing = 1,
+        .shaderSampledImageArrayDynamicIndexing  = 1,
+        .shaderStorageBufferArrayDynamicIndexing = 1,
+        .shaderStorageImageArrayDynamicIndexing  = 1,
+        .shaderClipDistance                      = 1,
+        .shaderCullDistance                      = 1,
+        .shaderFloat64                           = 0,
+        .shaderInt64                             = 1,
+        .shaderInt16                             = 1,
+        .shaderResourceResidency                 = 1,
+        .shaderResourceMinLod                    = 0,
+        .sparseBinding                           = 0,
+        .sparseResidencyBuffer                   = 0,
+        .sparseResidencyImage2D                  = 0,
+        .sparseResidencyImage3D                  = 0,
+        .sparseResidency2Samples                 = 0,
+        .sparseResidency4Samples                 = 0,
+        .sparseResidency8Samples                 = 0,
+        .sparseResidency16Samples                = 0,
+        .sparseResidencyAliased                  = 0,
+        .variableMultisampleRate                 = 0,
+        .inheritedQueries                        = 1,
+    };
+
+    VkPhysicalDeviceRobustness2FeaturesEXT robustness = {
+        .sType               = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
+        .pNext               = nullptr,
+        .robustBufferAccess2 = false,
+        .robustImageAccess2  = false,
+        .nullDescriptor      = true,
+    };
+
+    VkPhysicalDeviceVulkan12Features vulkan12Features = {
+        .sType                    = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        .pNext                    = &robustness,
+        .samplerMirrorClampToEdge = 1,
+        .drawIndirectCount        = 1,
+        .storageBuffer8BitAccess  = 1,
+        .shaderFloat16            = 1,
+        .shaderInt8               = 1,
+        .shaderSampledImageArrayNonUniformIndexing  = 1,
+        .shaderStorageBufferArrayNonUniformIndexing = 1,
+        .runtimeDescriptorArray                     = 1,
+        .timelineSemaphore                          = 1,
+        .bufferDeviceAddress                        = 1,
+    };
+
+    VkPhysicalDeviceMultiviewFeatures multiviewFeatures = {
+        .sType     = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES,
+        .pNext     = &vulkan12Features,
+        .multiview = 1,
+    };
+
+    VkPhysicalDevice16BitStorageFeatures storage16 = {
+        .sType                    = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
+        .pNext                    = &multiviewFeatures,
+        .storageBuffer16BitAccess = 1,
+    };
+
+    // Doom64-RT: the two features below are enabled solely for NRI, which
+    // wraps this device for the NRD denoiser lane and hard-requires
+    // extendedDynamicState + dynamicRendering + synchronization2
+    // (deps/NRI Source/VK/DeviceVK.hpp "Check hard requirements"; sync2 was
+    // already on). Both are additive -- nothing in RTGL1 changes behaviour by
+    // enabling them -- and universally supported on RT-capable drivers (core
+    // in Vulkan 1.3; this device is created as 1.2, so extension + feature
+    // must be stated explicitly or NRI's wrapped-device probe reads them as
+    // absent and refuses to create).
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT extDynStateFeatures = {
+        .sType                = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT,
+        .pNext                = &storage16,
+        .extendedDynamicState = 1,
+    };
+
+    VkPhysicalDeviceDynamicRenderingFeaturesKHR dynRenderingFeatures = {
+        .sType            = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR,
+        .pNext            = &extDynStateFeatures,
+        .dynamicRendering = 1,
+    };
+
+    VkPhysicalDeviceSynchronization2FeaturesKHR sync2Features = {
+        .sType            = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR,
+        .pNext            = &dynRenderingFeatures,
+        .synchronization2 = 1,
+    };
+
+    VkPhysicalDeviceRayTracingPipelineFeaturesKHR rtPipelineFeatures = {
+        .sType              = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR,
+        .pNext              = &sync2Features,
+        .rayTracingPipeline = 1,
+    };
+
+    auto asFeatures = VkPhysicalDeviceAccelerationStructureFeaturesKHR{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
+        .pNext = &rtPipelineFeatures,
+        .accelerationStructure = 1,
+    };
+
+    auto positionFetchFeatures = VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR,
+        .pNext = &asFeatures,
+        .rayTracingPositionFetch = 1,
+    };
+
+    auto rtQueryFeatures = VkPhysicalDeviceRayQueryFeaturesKHR{
+        .sType    = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,
+        .pNext    = selectPtr( supportsPositionFetch, &positionFetchFeatures, &asFeatures ),
+        .rayQuery = 1,
+    };
+
+    auto physicalDeviceFeatures2 = VkPhysicalDeviceFeatures2{
+        .sType    = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        .pNext    = &rtQueryFeatures,
+        .features = features,
+    };
+
+    auto deviceExtensions = std::vector{
+        VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+        VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
+        VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME,
+        VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
+        VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+        VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,
+        VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
+        VK_EXT_MEMORY_BUDGET_EXTENSION_NAME,
+        VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME,
+        // for NRI (NRD lane) -- see the feature structs above
+        VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME,
+        VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME,
+#ifdef RG_USE_DX12
+        VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME,
+        VK_KHR_EXTERNAL_FENCE_WIN32_EXTENSION_NAME,
+        VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
+#endif // RG_USE_DX12
+    };
+
+    // required: the path tracer's passes use ray queries (checked below like the others)
+    deviceExtensions.push_back( VK_KHR_RAY_QUERY_EXTENSION_NAME );
+    if( supportsPositionFetch )
+    {
+        deviceExtensions.push_back( VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME );
+    }
+
+    if( auto d = DLSS2::RequiredVulkanExtensions_Device( physDevice->Get() ) )
+    {
+        for( const char* dlssExt : d.value() )
+        {
+            // because 'bufferDeviceAddress' already set
+            if( strcmp( dlssExt, VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME ) == 0 )
+            {
+                continue;
+            }
+
+            deviceExtensions.push_back( dlssExt );
+        }
+    }
+
+    {
+        auto unsupported = std::vector< const char* >{};
+        for( const char* ext : deviceExtensions )
+        {
+            if( !l_supported( ext ) )
+            {
+                unsupported.push_back( ext );
+            }
+        }
+
+        if( !unsupported.empty() )
+        {
+            std::string msg = "VkDevice extensions are NOT supported:\n";
+            for( const char* u : unsupported )
+            {
+                msg += '\n';
+                msg += u;
+            }
+
+#ifdef RG_USE_SURFACE_WIN32
+            MessageBoxA( nullptr, msg.c_str(), "Unsupported GPU!", MB_OK | MB_ICONERROR );
+#endif
+
+            throw RgException{ RG_RESULT_ERROR_NO_VULKAN_EXTENSION, msg };
+        }
+    }
+
+    const auto queueCreateInfos = queues->GetDeviceQueueCreateInfos();
+
+    auto deviceCreateInfo = VkDeviceCreateInfo{
+        .sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .pNext                   = &physicalDeviceFeatures2,
+        .queueCreateInfoCount    = static_cast< uint32_t >( queueCreateInfos.size() ),
+        .pQueueCreateInfos       = queueCreateInfos.data(),
+        .enabledExtensionCount   = static_cast< uint32_t >( deviceExtensions.size() ),
+        .ppEnabledExtensionNames = deviceExtensions.data(),
+        .pEnabledFeatures        = nullptr,
+    };
+
+    VkResult r = vkCreateDevice( physDevice->Get(), &deviceCreateInfo, nullptr, &device );
+    VK_CHECKERROR( r );
+
+    // Doom64-RT: retained for NRD/NRI (NrdDenoiser) -- same as the instance list.
+    vkEnabledDeviceExtensions.assign( deviceExtensions.begin(), deviceExtensions.end() );
+
+    InitDeviceExtensionFunctions( device );
+
+    if( LibConfig().vulkanValidation )
+    {
+        InitDeviceExtensionFunctions_DebugUtils( device );
+    }
+
+#ifdef RG_USE_DX12
+    auto dx12prepare = [ & ] {
+        if( !InitDeviceExtensionFunctions_Win32( device ) )
+        {
+            debug::Error( "Failed to fetch Win32-specific VkDevice extensions, "
+                          "DX12 features are disabled." );
+            return;
+        }
+
+        auto luid = physDevice->GetLUID();
+        if( !luid )
+        {
+            debug::Error( "Failed to fetch GPU LUID, DX12 features are disabled." );
+            return;
+        }
+
+        dxgi::SetVk( device, physDevice->Get() );
+
+        DLSS3_DX12::LoadSDK( appGuid.c_str() );
+        FSR3_DX12::LoadSDK();
+    };
+    dx12prepare();
+#endif
+}
+
+void RTGL1::VulkanDevice::CreateSyncPrimitives()
+{
+    auto l_binarySemaphore = [ d = this->device ]( const char* name ) {
+        auto info = VkSemaphoreCreateInfo{
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+        };
+        VkSemaphore semaphore{};
+        VkResult    r = vkCreateSemaphore( d, &info, nullptr, &semaphore );
+        VK_CHECKERROR( r );
+        SET_DEBUG_NAME( d, semaphore, VK_OBJECT_TYPE_SEMAPHORE, name );
+        return semaphore;
+    };
+
+    auto l_fence = [ d = this->device ]( VkFenceCreateFlags flags, const char* name ) {
+        auto signaledFenceInfo = VkFenceCreateInfo{
+            .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+            .flags = flags,
+        };
+        VkFence  fence{};
+        VkResult r = vkCreateFence( d, &signaledFenceInfo, nullptr, &fence );
+        VK_CHECKERROR( r );
+        SET_DEBUG_NAME( d, fence, VK_OBJECT_TYPE_FENCE, name );
+        return fence;
+    };
+
+    for( uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++ )
+    {
+        vkswapchainAvailableSemaphores[ i ] =
+            l_binarySemaphore( "Vulkan Swapchain Image available semaphore" );
+        emulatedSemaphores[ i ]       = l_binarySemaphore( "Emulated semaphore" );
+        debugFinishedSemaphores[ i ]  = l_binarySemaphore( "Debug render finished semaphore" );
+        inFrameSemaphores[ i ]        = l_binarySemaphore( "In-frame semaphore" );
+
+        frameFences[ i ]      = l_fence( VK_FENCE_CREATE_SIGNALED_BIT, "Frame fence" );
+        outOfFrameFences[ i ] = l_fence( 0, "Out of frame fence" );
+    }
+}
+
+void RTGL1::VulkanDevice::DestroyInstance()
+{
+    if( debugMessenger != VK_NULL_HANDLE )
+    {
+        svkDestroyDebugUtilsMessengerEXT( instance, debugMessenger, nullptr );
+    }
+
+    vkDestroyInstance( instance, nullptr );
+}
+
+void RTGL1::VulkanDevice::DestroyDevice()
+{
+    vkDestroyDevice( device, nullptr );
+}
+
+void RTGL1::VulkanDevice::DestroySyncPrimitives()
+{
+    for( uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++ )
+    {
+        vkDestroySemaphore( device, vkswapchainAvailableSemaphores[ i ], nullptr );
+        vkDestroySemaphore( device, debugFinishedSemaphores[ i ], nullptr );
+        vkDestroySemaphore( device, inFrameSemaphores[ i ], nullptr );
+        vkDestroySemaphore( device, emulatedSemaphores[ i ], nullptr );
+        vkDestroyFence( device, frameFences[ i ], nullptr );
+        vkDestroyFence( device, outOfFrameFences[ i ], nullptr );
+    }
+}
+
+void RTGL1::VulkanDevice::ValidateAndOverrideCreateInfo( const RgInstanceCreateInfo* pInfo ) const
+{
+    using namespace std::string_literals;
+
+    if( pInfo == nullptr )
+    {
+        throw RgException( RG_RESULT_WRONG_FUNCTION_ARGUMENT, "Argument is null" );
+    }
+
+    {
+        int count = !!pInfo->pWin32SurfaceInfo + !!pInfo->pMetalSurfaceCreateInfo +
+                    !!pInfo->pWaylandSurfaceCreateInfo + !!pInfo->pXcbSurfaceCreateInfo +
+                    !!pInfo->pXlibSurfaceCreateInfo;
+
+        if( count != 1 )
+        {
+            throw RgException( RG_RESULT_WRONG_FUNCTION_ARGUMENT,
+                               "Exactly one of the surface infos must be not null" );
+        }
+    }
+
+    if( pInfo->rasterizedSkyCubemapSize == 0 )
+    {
+        throw RgException( RG_RESULT_WRONG_FUNCTION_ARGUMENT,
+                           "rasterizedSkyCubemapSize must be non-zero" );
+    }
+
+    if( pInfo->primaryRaysMaxAlbedoLayers > MATERIALS_MAX_LAYER_COUNT )
+    {
+        throw RgException( RG_RESULT_WRONG_FUNCTION_ARGUMENT,
+                           "primaryRaysMaxAlbedoLayers must be <="s +
+                               std::to_string( MATERIALS_MAX_LAYER_COUNT ) );
+    }
+
+    if( pInfo->indirectIlluminationMaxAlbedoLayers > MATERIALS_MAX_LAYER_COUNT )
+    {
+        throw RgException( RG_RESULT_WRONG_FUNCTION_ARGUMENT,
+                           "indirectIlluminationMaxAlbedoLayers must be <="s +
+                               std::to_string( MATERIALS_MAX_LAYER_COUNT ) );
+    }
+
+#if SUPPRESS_TEXLAYERS
+    {
+        if( pInfo->primaryRaysMaxAlbedoLayers > 1 ||
+            pInfo->indirectIlluminationMaxAlbedoLayers > 1 || pInfo->allowTexCoordLayer1 ||
+            pInfo->allowTexCoordLayer2 || pInfo->allowTexCoordLayer3 )
+        {
+            debug::Error( "SUPPRESS_TEXLAYERS shader macro is active, "
+                          "texture layers are not supported in this build. Enforcing:\n"
+                          "primaryRaysMaxAlbedoLayers = 1\n"
+                          "indirectIlluminationMaxAlbedoLayers = 1\n"
+                          "allowTexCoordLayer1 = false\n"
+                          "allowTexCoordLayer2 = false\n"
+                          "allowTexCoordLayer3 = false" );
+        }
+
+        auto ovrd = const_cast< RgInstanceCreateInfo* >( pInfo );
+
+        ovrd->primaryRaysMaxAlbedoLayers          = 1;
+        ovrd->indirectIlluminationMaxAlbedoLayers = 1;
+        ovrd->allowTexCoordLayer1                 = false;
+        ovrd->allowTexCoordLayer2                 = false;
+        ovrd->allowTexCoordLayer3                 = false;
+    }
+#endif
+
+    if( pInfo->worldScale <= 0.00001f )
+    {
+        throw RgException( RG_RESULT_WRONG_FUNCTION_ARGUMENT, "worldScale is too small" );
+    }
+
+    if( Utils::IsAlmostZero( pInfo->worldUp ) )
+    {
+        throw RgException( RG_RESULT_WRONG_FUNCTION_ARGUMENT,
+                           "worldUp vector is too small to represent direction" );
+    }
+
+    if( Utils::IsAlmostZero( pInfo->worldForward ) )
+    {
+        throw RgException( RG_RESULT_WRONG_FUNCTION_ARGUMENT,
+                           "worldForward vector is too small to represent direction" );
+    }
+}

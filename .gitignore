@@ -1,0 +1,18 @@
+*.rsuser
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.userprefs
+.vs/
+.idea/
+.vscode/
+
+Build/
+
+# Local CMake build (do not commit)
+BuildCMake/
+
+# Backup / scratch
+*.bak
+

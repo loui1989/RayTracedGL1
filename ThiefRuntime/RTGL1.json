@@ -1,0 +1,9 @@
+{
+  "version": 0,
+  "developerMode": true,
+  "debugWindows": false,
+  "vulkanValidation": false,
+  "dx12Validation": false,
+  "dlssValidation": false,
+  "fpsMonitor": false
+}

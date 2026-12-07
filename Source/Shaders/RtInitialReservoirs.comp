@@ -1,0 +1,96 @@
+// Copyright (c) 2022 Sultim Tsyrendashiev
+// 
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+// 
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+// 
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+#version 460
+
+// don't need albedo for direct illumination
+#define MATERIAL_MAX_ALBEDO_LAYERS 0
+#define MATERIAL_LIGHTMAP_LAYER_INDEX -1
+
+#define DESC_SET_TLAS 0
+#define DESC_SET_FRAMEBUFFERS 1
+#define DESC_SET_GLOBAL_UNIFORM 2
+#define DESC_SET_VERTEX_DATA 3
+#define DESC_SET_TEXTURES 4
+#define DESC_SET_RANDOM 5
+// Doom64-RT: the volumetric set (cloud map), for cloudSunAttenuation in Light.h.
+#define DESC_SET_VOLUMETRIC 11
+#define DESC_SET_LIGHT_SOURCES 6
+#define LIGHT_SAMPLE_METHOD (LIGHT_SAMPLE_METHOD_INITIAL)
+#include "RaygenCommon.h"
+
+void main()
+{
+    RAYGEN_RETURN_IF_OUTSIDE( globalUniform.renderWidth, globalUniform.renderHeight, 1 );
+
+    const ivec2 pix = ivec2(gl_LaunchIDEXT.xy);
+    const uint seed = getRandomSeed(pix, globalUniform.frameId);
+    const Surface surf = fetchGbufferSurface(pix);
+
+    // rt_debug_restir_m 2: a per-pixel report of what the light selection sees, stored in
+    // place of the reservoir (x: flags, y: the largest target pdf as float bits), for
+    // reading back from a frame dump. Bits: 1 sky, 2 no lights, 4 a light reaches the
+    // surface, 8 a light's target pdf is NaN/Inf, 16 bad normal, 32 bad position, 64 a light
+    // sample is NaN, 128 sun target pdf NaN/Inf, 256 sun reaches the surface, 512 the RIS
+    // weight sum is NaN/Inf, 1024 the reservoir is valid, 2048 bad random numbers.
+    if (globalUniform.debugRestirM == 2)
+    {
+        uint  flags  = 0;
+        float maxPdf = 0.0;
+        if (surf.isSky)                  { flags |= 1u; }
+        if (globalUniform.lightCount == 0) { flags |= 2u; }
+        if (!surf.isSky)
+        {
+            for (uint i = 0; i < min(globalUniform.lightCount, 512u); i++)
+            {
+                const LightSample ls = sampleLight(lightSources[LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET + i], surf.position, vec2(0.5));
+                const float t = targetPdfForLightSample(ls, surf);
+                if (isnan(t) || isinf(t)) { flags |= 8u; } else { maxPdf = max(maxPdf, t); }
+                if (any(isnan(ls.position)) || isnan(ls.dw) || any(isnan(ls.color))) { flags |= 64u; }
+            }
+            if (maxPdf > 0.0) { flags |= 4u; }
+            if (any(isnan(surf.normal)) || abs(dot(surf.normal, surf.normal) - 1.0) > 0.1) { flags |= 16u; }
+            if (any(isnan(surf.position)) || any(isinf(surf.position))) { flags |= 32u; }
+            if (globalUniform.directionalLightExists != 0)
+            {
+                const LightSample ls = sampleLight(lightSources[LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET], surf.position, vec2(0.5));
+                const float t = targetPdfForLightSample(ls, surf);
+                if (isnan(t) || isinf(t)) { flags |= 128u; }
+                if (t > 0.0) { flags |= 256u; }
+            }
+            const vec2 rr = getLightPointRnd(seed);
+            if (any(isnan(rr)) || any(greaterThan(rr, vec2(1.0))) || any(lessThan(rr, vec2(0.0)))) { flags |= 2048u; }
+            const Reservoir full = calcInitialReservoir(seed, RANDOM_SALT_INITIAL_RESERVOIRS_BASE, surf, rr);
+            if (isnan(full.weightSum) || isinf(full.weightSum)) { flags |= 512u; }
+            if (isReservoirValid(full)) { flags |= 1024u; }
+        }
+        imageStore(framebufReservoirsInitial, pix, uvec4(flags, floatBitsToUint(maxPdf), 0, 0));
+        return;
+    }
+
+    if (surf.isSky)
+    {
+        imageStoreReservoirInitial(emptyReservoir(), pix);
+        return;
+    }
+
+    Reservoir normalizedInitial = calcInitialReservoir(seed, RANDOM_SALT_INITIAL_RESERVOIRS_BASE, surf, getLightPointRnd(seed));
+    imageStoreReservoirInitial(normalizedInitial, pix);
+}
