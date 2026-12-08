@@ -236,6 +236,10 @@ void RTGL1::Scene::AddDefaultCamera( const RgCameraInfo& info )
     assert( !info.pNext || pnext::cast< RgCameraInfoReadbackEXT >( info.pNext ) );
 
     cameraInfo_Default = info;
+    // (Thief RT: a camera asked for before this one came -- a swapchained
+    // primitive's, given before the scene's camera -- was the fallback one,
+    // at the origin looking along -Z, and it stayed for the whole frame)
+    curFrameCamera = {};
 }
 
 const RTGL1::Camera& RTGL1::Scene::GetCamera( float fallbackAspect )
