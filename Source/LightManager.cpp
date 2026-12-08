@@ -244,8 +244,8 @@ void RTGL1::LightManager::Add( uint32_t           frameIndex,
                     }
                     if( ( s_seen % 600 ) == 1 )
                     {
-                        const float area = float( RG_PI ) * std::max( MIN_SPHERE_RADIUS, lext.radius ) *
-                                           std::max( MIN_SPHERE_RADIUS, lext.radius );
+                        const float area = 3.14159265f * std::max( 0.005f, lext.radius ) *
+                                           std::max( 0.005f, lext.radius );
                         auto  c    = RTGL1::Utils::UnpackColor4DPacked32< RgFloat3D >( lext.color );
                         float mult = CalculateLightStyle( light.additional, lightstyles );
                         debug::Warning( "LAVA PROBE: seen={} dim={} added={} | pos=({:.2f} {:.2f} {:.2f}) m "
